@@ -1800,3 +1800,24 @@ Why: an MVS game jumps back to the BIOS (SYSTEM_RETURN, $c00444) when its demo c
 
 Not built. The README lists it as a limitation: use a single-slot board, or slot 1 and expect the other slots' saves to be lost.
 
+## 58. ROM data pointers the provenance runs never reached: the night fleet's fade, the ending's text (2026-11-17, `DP_EXTRA`; release fz75)
+
+The coverage behind `analysis/code_seeds.txt` stops before the final stage, so the conversion's code and data discovery was audited with runs that reach it: every nation two-player, every pilot alone, both loops to the true ending, continues, the attract, test mode and every check-mode item (hold P1 A at test-mode entry), on the original in a MAME built with `MAME_COVERAGE_DIR` (`-debug -debugger none`; a lives refill, the shot held three frames in four).
+
+**Code: complete.** 22,611 executed instruction starts, none outside the build's 24,361 (analyze68k over code_seeds + code_seeds_static): recover_code.py's pointer tables already reach the final stage's 37 object types (164-200, spawned by stage 8's script commands 182-190) and the check-mode screens. 5,207 of the executed starts are not in code_seeds.txt.
+
+**ROM data pointers: three tables missing from data_pointers.txt.** The provenance tap of classify_pointers.py (every pointer-shaped candidate, the reading PC), rerun on the same scenarios:
+1. **Fade list 0, the night fleet's** (stage script command 12, parameter 0; the list at 0x57fd8, read at 0x17ffe): its seven destinations 0x57fdc-0x5800c (step 8; palette 0x1a0030, 32, 34, 0x202, 0x4c2, 0x4e2, 0x6a2) were never relocated - nation 0's stage order has no night fleet, and the other lists (0x58058 up) are in the file. On fz74 (MAME, nation 2's second game opens on it) 0x2a33a writes the raw 0x1a00xx, the Neo's work RAM mirror (the original's 0xfef0xx, unused), and the seven palette entries keep the previous scene's colours (0xd01030 0x1064 against 0xa696 with the fix).
+2. **The second loop's ending** (the routine at 0x9e94 reads the long at 0x11e98 at 0x9e9a and copies a word list there): the lookup RAM destination 0x1c5800 of the pieces of its closing text. On fz74 the copy lands in the work RAM mirror (the original's 0xff4800) and the text reads "RIGT AE" with the previous scene's lookup entries; the original and the fix show "THE END", the same at +30, +90 and +200 frames.
+3. **The test menu's cursor** (the routine at 0x29e60 picks a per-menu table from 0x29e82 and writes the cursor through the entry it reads at 0x29e7a): 17 tile VRAM addresses at 0x29e92-0x29ed2. Not reachable in the conversion (the service switch is not offered; test mode is the BIOS's), relocated for completeness.
+
+Other new readers of pointer-shaped data were read as values, not addresses (0x1f870-0x1f884 a piece's offsets; 0x27aba and 0x28d7e longs that are numbers).
+
+`DP_EXTRA=1` (tools/aerofgt2neo.py load_data_pointer_list): `analysis/data_pointers_extra.txt` (25 entries) is relocated as well. The file comes from `EXTRA_TABLES` in tools/classify_pointers.py, written next to data_pointers.txt, so the main file - and every build without the switch - stays as it was. A rerun of the classifier with provenance that reaches the night fleet would also put list 0's entries in data_pointers.txt (harmless with the switch on; the switch-off builds would then differ from fz74).
+
+**Released as fz75:** the release switches + DP_EXTRA=1; p1 CRC d69eee48, SHA1 c8c5adb0...; assist p1 39721ffe; the other files fz74's. 2,846 relocation patches (fz74 2,821), 33 bytes of p1 different. `DP_EXTRA` off builds fz74 byte for byte (p1 091b7cbd...), the plain build is unchanged. Checked in MAME only; no code changes (pointer values in data), so no profile rerun. Not yet deployed on the MiSTer.
+
+Also noted on the way: work/catalog/sprites/objects.json lacks 27 of the final stage's object types (their tables take the general path: speed, not correctness; the profile matrix has never measured the final stage), and work/play/fp/botsel.lua's lives (+0x1c of 0xff06c0/0xff0720) read other bytes on the original - the counters are 0xff60dd / 0xff613d (the player records at 0xff60c0 / 0xff6120).
+
+**Files:** tools/aerofgt2neo.py (DP_EXTRA, load_data_pointer_list, RELEASE_DEFS), tools/classify_pointers.py (EXTRA_TABLES), analysis/data_pointers_extra.txt, README (fz75 checksums).
+

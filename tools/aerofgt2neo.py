@@ -32,7 +32,7 @@ sys.path.insert(0, HERE)
 RELEASE_DIRECT = "1"
 RELEASE_DEFS = ("FUSED=1,GX_XPRE=1,FZ_PD=1,GX_SCAN=1,FZ_TPL=1,FX_HOV=1,BG_HIDECLR=1,BG_SETSCR=1,"
                 "UB_LOGO=1,BG_CUTCAP=1,BG_SCRRING=1,SPR_FLIPRES=1,FX_HOVCHG=1,GX_BAND=1,GX_CULLK=1,"
-                "FZ_FASTR=1,FZ_EARLYB=1,FZ_OVF=2,FZ_OVFPB=1,FZ_HOLE=1,FZ_FLIPM=1,SD_FREE=1,BG_FIXCLR=1,SOFT_RB=1")
+                "FZ_FASTR=1,FZ_EARLYB=1,FZ_OVF=2,FZ_OVFPB=1,FZ_HOLE=1,FZ_FLIPM=1,SD_FREE=1,BG_FIXCLR=1,SOFT_RB=1,DP_EXTRA=1")
 os.environ.setdefault("AEROFGT_DIRECT", RELEASE_DIRECT)
 os.environ.setdefault("AEROFGT_DEFS", RELEASE_DEFS)
 
@@ -73,6 +73,10 @@ def soak_stream():
 BP_SHOTS = re.search(r"(^|,)\s*BP_SHOTS\s*=\s*1\b", os.environ.get("AEROFGT_DEFS", "")) is not None
 SHOT_TYPES = ("000e", "000f", "0011", "0012", "0013", "0016", "0017")    # the player shot object types
 SD_FREE = re.search(r"(^|,)\s*SD_FREE\s*=\s*1\b", os.environ.get("AEROFGT_DEFS", "")) is not None
+# (DP_EXTRA) the ROM data pointers of analysis/data_pointers_extra.txt relocated too: the ones the
+# provenance runs behind data_pointers.txt never reached (the night fleet's palette fade list, the
+# second loop's ending, the test menu's cursor; tools/classify_pointers.py EXTRA_TABLES)
+DP_EXTRA = re.search(r"(^|,)\s*DP_EXTRA\s*=\s*1\b", os.environ.get("AEROFGT_DEFS", "")) is not None
 if re.search(r"(^|,)\s*UB_LOGO\s*=\s*1\b", os.environ.get("AEROFGT_DEFS", "")):
     os.environ["AEROFGT_UBLOGO"] = "1"      # (gfx.build: the logo tiles; build_prom: the lookup tables)
 HAL_BASE = 0x080000
@@ -371,14 +375,16 @@ def run(cmd, cwd=None):
 
 
 def load_data_pointer_list():
-    """ROM data longs classified as pointers (analysis/data_pointers.txt)."""
-    path = os.path.join(ROOT, "analysis", "data_pointers.txt")
+    """ROM data longs classified as pointers (analysis/data_pointers.txt; with DP_EXTRA also
+    analysis/data_pointers_extra.txt)."""
     out = set()
-    if os.path.exists(path):
-        for line in open(path):
-            line = line.split("#")[0].strip()
-            if line:
-                out.add(int(line.split()[0], 16))
+    for name in ("data_pointers.txt",) + (("data_pointers_extra.txt",) if DP_EXTRA else ()):
+        path = os.path.join(ROOT, "analysis", name)
+        if os.path.exists(path):
+            for line in open(path):
+                line = line.split("#")[0].strip()
+                if line:
+                    out.add(int(line.split()[0], 16))
     return out
 
 

@@ -80,11 +80,11 @@ New work is added behind `AEROFGT_DEFS` switches. A build with a new switch turn
 
 The build command above, with the emblem image made by `tools/make_vslogo.py`, produces exactly these files. If yours differ, check that your `aerofgt.zip` is the MAME dump the converter expects; it stops with an error if a file's CRC is wrong. The Neo Geo set given with `--secref` does not change them: `sonicwi3.zip` and `sonicwi2.zip` give the same files.
 
-The cartridge set, `out/aerofgtn/` (release fz74):
+The cartridge set, `out/aerofgtn/` (release fz75):
 
 | File | Size | CRC32 | SHA1 |
 |---|---|---|---|
-| `538-p1.p1` | 1,048,576 | `08c5d4e8` | `091b7cbd04a117bf7d53871bf31888858e94fe1a` |
+| `538-p1.p1` | 1,048,576 | `d69eee48` | `c8c5adb0136b00b0cab30e687bd41ee61859fad2` |
 | `538-s1.s1` | 131,072 | `0d03fe97` | `66c4bd3fd4f96b6e091a3dd940f2b3dbd9532a57` |
 | `538-m1.m1` | 131,072 | `099dcce7` | `72afbb063e1be6a013c5d0921b76763f1383879e` |
 | `538-v1.v1` | 2,097,152 | `b72e6abe` | `a7276d1cb693286fe87f945c9254e2f62bf28acb` |
@@ -95,7 +95,7 @@ The MAME-only assist set, `out/aerofgtna/`, made by the same command:
 
 | File | Size | CRC32 | SHA1 |
 |---|---|---|---|
-| `538a-p1.p1` | 1,048,576 | `e729255e` | `ff612ccfc2d9d2578f062d7975bea9c558fa1b76` |
+| `538a-p1.p1` | 1,048,576 | `39721ffe` | `78288e5072cb09fe4f38b10dc61716744cc53c48` |
 | `538a-t1.bin` | 1,048,576 | `5bcd6831` | `1479c87dc3454203e1df16dc59f5180434e98fcb` |
 | `538a-t2.bin` | 4,194,304 | `2f66876b` | `db7c4ecc7b562f4d27df08400c46aa9c1cc38b95` |
 
@@ -125,7 +125,7 @@ The test tools live in `tests/` and `work/play/`. The main ones:
 
 ## Current status
 
-The current release is **fz74** (2026-10-21). It runs on the MiSTer and in MAME, has been played through on both, and has no known reboots or display faults.
+The current release is **fz75** (2026-11-17). It runs on the MiSTer and in MAME, has been played through on both, and has no known reboots or display faults.
 
 Slowdown is the share of frames where the game's logic misses a vblank, so the game runs slower for that frame. The original arcade slows down too. In the profile matrix, the conversion slows down less than the arcade in every nation:
 
