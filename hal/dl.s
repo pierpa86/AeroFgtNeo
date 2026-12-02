@@ -244,6 +244,7 @@ RSTUB	macro
 
 ; (hal/fx.s, the sprite RAM lost: the boot RAM test) no updates, each set its own
 ; table.  Keeps every register.
+	ifeq VRAM_STAGE
 dl_init:
 	movem.l d0/a0-a1,-(sp)
 	lea     DL_SETS,a1
@@ -2593,6 +2594,8 @@ sh2_drop:
 	rts
 	endif
 
+	endif
+
 ; A flip writes its list's text strips with its sprites (fx_hud_flushall), its time
 ; counted; once flips were deferred twice in a row (FX_FLATE) one that does not fit with
 ; them goes without (FX_FNOH): the commit's fx_hud_flush writes them, while its time
@@ -2607,6 +2610,7 @@ fx_flip_hud:
 	jmp     fx_hud_flushall
 .q:	jmp     fx_hud_apply
 
+	ifeq VRAM_STAGE
 ; dl_vis keeping d4.
 dl_vis2:
 	move.w  d4,-(sp)
@@ -2814,3 +2818,5 @@ dl_flip:
 	rts
 .late:	moveq   #1,d0
 	rts
+
+	endif

@@ -352,6 +352,45 @@ fz_build:
 
 ; the objects a0 .. d4 ($60 bytes each), eight slots a turn
 fz_pass:
+	if (VRAM_STAGE=1)&(FZ_SHED=0)
+	; The first list starts with two player slots. Its remaining 128
+	; entries and every other list are a multiple of eight. Each slot is
+	; read immediately before its record, preserving the game's order.
+	ifne (G_DX_OBJ2-G_DX_OBJ1)-130*$60
+	fail "unexpected player list size"
+	endif
+	ifne ((G_DX_OBJ3-G_DX_OBJ2)-48*$60)|((G_DX_OBJ4-G_DX_OBJ3)-16*$60)|((G_DX_OBJ5-G_DX_OBJ4)-64*$60)
+	fail "unexpected object list size"
+	endif
+	movea.l a0,a5
+	cmpa.l  #G_DX_OBJ1,a5
+	bne.s   .block
+	tst.b   (a5)
+	bpl.s   .second
+	bsr.w   fz_rec
+.second:	tst.b   $60(a5)
+	bpl.s   .after_players
+	lea     $60(a5),a0
+	bsr.w   fz_rec
+.after_players:	lea $c0(a5),a5
+.block:
+fz_slot macro
+	tst.b   \1(a5)
+	bpl.s   .next\@
+	lea     \1(a5),a0
+	bsr.w   fz_rec
+.next\@:
+	endm
+slot_ofs set 0
+	rept 8
+	fz_slot slot_ofs
+slot_ofs set slot_ofs+$60
+	endr
+	lea     $300(a5),a5
+	cmpa.l  d4,a5
+	blo.s   .block
+	rts
+	else
 .s:	cmpa.l  d4,a0
 	bhs.s   .x
 	tst.b   (a0)
@@ -399,6 +438,7 @@ fz_pass:
 	lea     $60(a0),a0
 	bra.s   .s
 .x:	rts
+	endif
 
 ; the group $ff42c0..$ff48c0 in x order (hal/dx.s dx_group), in slot order if $ff90e6
 fz_group:
@@ -407,6 +447,40 @@ fz_group:
 	movea.l #G_DX_OBJ3,a0
 	move.l  #G_DX_OBJ4,d4
 	bra.w   fz_pass
+	ifne VRAM_STAGE
+.s:	lea     -16*4(sp),sp            ; pairs of (key, object offset)
+	movea.l sp,a5
+	movea.l sp,a6                   ; end of the sorted pairs
+	movea.l #G_DX_OBJ3,a0
+	moveq   #15,d7
+.o:	tst.b   (a0)
+	bpl.s   .on
+	move.w  $10(a0),d0
+	addi.w  #$8000,d0
+	movea.l a6,a3
+.sh:	cmpa.l  a5,a3
+	beq.s   .put
+	cmp.w   -4(a3),d0
+	bhi.s   .put                    ; equal keys precede older slots
+	move.l  -4(a3),(a3)
+	subq.l  #4,a3
+	bra.s   .sh
+.put:	move.w  d0,(a3)
+	move.w  a0,2(a3)                ; all 16 objects are in the same 64 KiB bank
+	addq.l  #4,a6
+.on:	lea     $60(a0),a0
+	dbra    d7,.o
+	move.l  a6,d6
+	sub.l   a5,d6
+	lsr.w   #2,d6
+	movea.l a5,a6
+	bra.s   .e1
+.e:	movea.l #G_DX_OBJ3&$ff0000,a0
+	move.w  2(a6),d0
+	moveq   #0,d1
+	move.w  d0,d1
+	adda.l  d1,a0
+	else
 .s:	lea     -16*6(sp),sp            ; (key.w, object.l) x 16 at most
 	movea.l sp,a5
 	moveq   #0,d6
@@ -440,6 +514,7 @@ fz_group:
 	movea.l a5,a6
 	bra.s   .e1
 .e:	movea.l 2(a6),a0
+	endif
 	move.w  d6,d2                   ; (fz_rec clobbers d6: the loop ran on into stale
 	ifne FZ_SHED
 	tst.b   FZ_SH_LV
@@ -456,9 +531,17 @@ fz_group:
 .r1:
 	endif
 	move.w  d2,d6                   ; attract's missiles, 2026-10-18; d2 is fz_build's)
+	ifne VRAM_STAGE
+	addq.l  #4,a6
+	else
 	addq.l  #6,a6
+	endif
 .e1:	dbra    d6,.e
+	ifne VRAM_STAGE
+	lea     16*4(sp),sp
+	else
 	lea     16*6(sp),sp
+	endif
 	rts
 
 ; object a0 (active) -> its records at a1 (none past a4: FZB_OVF).  d5 = the pass's
@@ -527,8 +610,54 @@ FZ_FRBAD        equ $d00f34         ; l: different
 	or.w    d7,d1
 	move.w  d1,(a1)+
 	move.w  #(FZU_FAST<<8)|$fe,d7
+	bra.w   .tw
+	if (VRAM_STAGE=1)&(FZ_FASTRCHK=0)
+.tnf:	cmpi.w  #3,LAY_SETS            ; city's display uses zero object-scroll offsets
+	bne.s   .defer
+	tst.w   FZ_FYM
+	beq.s   .defer
+	; Match fz_fast_rd's signed preclip, including its 512-pixel wrap.
+	cmpi.w  #$fee0,d1
+	bhs.s   .cy
+	cmpi.w  #224,d1
+	bhs.s   .skip
+.cy:	cmpi.w  #$ff40,d7
+	bhs.s   .cx
+	cmpi.w  #320,d7
+	bhs.s   .skip
+.cx:	andi.w  #511,d1
+	cmpi.w  #224,d1
+	blo.s   .vy
+	moveq   #14,d0
+	and.b   12(a3),d0
+	lsl.w   #3,d0
+	add.w   d1,d0
+	cmpi.w  #496,d0
+	bls.s   .skip
+.vy:	andi.w  #511,d7
+	cmpi.w  #320,d7
+	blo.s   .vx
+	moveq   #14,d0
+	and.b   13(a3),d0
+	lsl.w   #3,d0
+	add.w   d7,d0
+	cmpi.w  #496,d0
+	bls.s   .skip
+.vx:	move.w  12(a3),d0
+	andi.w  #$ff00,d0
+	or.w    d0,d1
+	move.w  d1,(a1)+
+	or.w    14(a3),d7
+	move.w  d7,(a1)+
+	move.w  #(FZU_FAST<<8)|$fe,d7
 	bra.s   .tw
-.tnf:	move.w  d1,(a1)+                ; +4 y, +6 x (the pass's tests)
+.skip:	subq.l  #4,a1
+	rts
+.defer:
+	else
+.tnf:
+	endif
+	move.w  d1,(a1)+                ; +4 y, +6 x (the pass's tests)
 	move.w  d7,(a1)+
 	move.w  #(FZU_FAST<<8)|$ff,d7
 .tw:	move.l  8(a3),d3                ; w2 | w3
@@ -1228,10 +1357,10 @@ fz_due:
 	move.l  FZB_SEQ(a0),d3          ; the later build is the one, the earlier dropped
 	cmp.l   FZB_SEQ(a3),d3          ; (fz_build freed it itself until 2026-10-19: the race
 	bhi.s   .e2                     ; above)
-	bsr.s   .dup
+	bsr.w   .dup
 	bra.s   .n
 .e2:	exg     a0,a3
-	bsr.s   .dup
+	bsr.w   .dup
 	exg     a0,a3
 .e1:	movea.l a0,a3
 	bra.s   .n
@@ -1246,10 +1375,10 @@ fz_due:
 	move.l  FZB_SEQ(a0),d3          ; the same stamp (two rounds in one frame): the
 	cmp.l   FZB_SEQ(a1),d3          ; later build is the one, the other never shown
 	bhi.s   .d2
-	bsr.s   .dup
+	bsr.w   .dup
 	bra.s   .n
 .d2:	exg     a0,a1
-	bsr.s   .dup
+	bsr.w   .dup
 	exg     a0,a1
 	bra.s   .new
 .nw:	move.l  a1,d3                   ; newer than the best so far: that one is dropped
@@ -1329,6 +1458,12 @@ fz_begin:
 	move.w  #$ffff,FZ_MG_HN         ; (FZ_MERGE: no last record; on for a set after a large
 	cmpi.w  #FZ_MGT,HAL_SPR_PREV    ; one)
 	scc     FZ_MG_ON
+	ifne VRAM_STAGE
+	cmpi.w  #3,LAY_SETS
+	bne.s   .merge_ready
+	sf      FZ_MG_ON                ; city streams have independent clipped heads
+.merge_ready:
+	endif
 	endif
 	movea.l FZ_DUE,a0
 	move.b  #2,FZB_ST(a0)
@@ -1485,7 +1620,7 @@ fz_anch:
 	bmi.s   .x
 .rn:	lea     FZ_RSZ(a1),a1
 .r1:	dbra    d3,.r
-.sum:	addi.w  #SPR_PB,d2
+.sum:	VIDEO_OPERAND add,MIN,d2
 	cmp.w   HAL_SPR_GNEXT,d2
 	bhs.s   .x
 	move.w  d2,d0
@@ -1584,6 +1719,12 @@ fz_go:
 
 ; the next piece of the table (a5 up one, a0 its routine), or the next table
 fz_next:
+	ifne VRAM_STAGE
+	tst.b   LOW_ALLOC
+	beq.s   .normal
+	bsr     fz_low_finish
+.normal:
+	endif
 	ifeq FUSED-2
 	move.w  FZ_SR,sr                ; (the piece's VRAM sequence done: the slot may come)
 	subq.w  #1,FZ_LEFT
@@ -1857,6 +1998,15 @@ fz_bul:
 
 ; d2-d5 = the entry's words: the shape routine (hal_spr_go's dispatch; no head slot
 ; left: the rest dropped)
+FZ_OCCLUDE macro
+	ifne VRAM_STAGE
+	btst    #13,d4
+	bne.s   .front\@
+		jsr     fz_low_piece
+.front\@:
+	endif
+	endm
+
 fz_disp:
 	ifne FZ_DIAG
 	lea     FZ_DW,a1
@@ -1868,6 +2018,7 @@ fz_disp:
 	cmpa.l  (sp),a4
 	endif
 	bhs.w   fz_nsl
+	FZ_OCCLUDE
 	ifne FZ_MERGE
 	tst.b   FZ_MG_ON
 	beq.s   .nm
@@ -1994,9 +2145,12 @@ fz_fast_rd:
 	endif                           ; it the pass stopped ~3k cycles earlier, fz52: +1.3 points)
 	btst    #13,d4                  ; behind tilemap 1: as spr_lo_v/z (hal/spr.s) before
 	bne.s   .fr                     ; the shape's routine (the record holds that one: a
-	st      SS_PRIO(a6)             ; garbage jump through spr_lo's d1 until 2026-10-18,
+	ifeq VRAM_STAGE
+	st      SS_PRIO(a6)
+	endif
 	subi.w  #LO_UNITS,d7            ; fz35-fz39: garbage sprites in the title and the
 .fr:	swap    d7                      ; game over screens on the device and in MAME)
+	FZ_OCCLUDE
 	movea.l (a5),a1
 	jmp     (a1)
 	ifne FZ_FASTCHG
@@ -2100,9 +2254,12 @@ fz_fastv_rd:
 	addi.w  #FZU_FASTV,d7           ; (the shape routine's slack and the tests not run)
 	btst    #13,d4                  ; behind tilemap 1: as fz_fast_rd
 	bne.s   .fr
+	ifeq VRAM_STAGE
 	st      SS_PRIO(a6)
+	endif
 	subi.w  #LO_UNITS,d7
 .fr:	swap    d7
+	FZ_OCCLUDE
 	ifne FZ_MERGE
 	tst.b   FZ_MG_ON
 	beq.s   .nm
@@ -2129,13 +2286,13 @@ fz_fastv_rd:
 	if BP_STABLE|FZ_RC
 	fail    "FZ_SHED wants the records' first byte free (BP_STABLE, FZ_RC off)"
 	endif
-FZ_SH           equ $10fc30         ; (the idle stack's deep end before the collision index:
+FZ_SH           equ G_TRAMP+$30         ; (the idle stack's deep end before the collision index:
 FZ_SH_LV        equ FZ_SH           ; AUDIT 45's WATCH) b: the level (0-2)
 FZ_SH_C         equ FZ_SH+1         ; b: passes without a drop since
 FZ_SH_D         equ FZ_SH+2         ; l: HAL_SPR_DROP at the last pass's begin
 FZ_SHN          equ FZ_SH+6         ; l: records shed
 FZ_SH_P         equ FZ_SH+10        ; b: the pass's parity
-	if FZ_SH+11>$10fc40
+	if FZ_SH+11>G_TRAMP+$40
 	fail    "FZ_SHED's state over the collision index's"
 	endif
 ; after fz_rec: the object's records (from 4(sp) to a1) marked when its type is an effect's.
@@ -2184,7 +2341,11 @@ GXI	set     GXI+1
 ; buffered sets over the ring's 338 columns.  On while the previous set took FZ_MGT
 ; columns or more (fz_begin: FZ_MG_ON); the state at FZ_MG (the idle stack's deep end,
 ; after the collision index: AUDIT 45's WATCH found no write to 0x10fc30..0x10fdaf).
-FZ_MG           equ $10fd9c
+	ifne VRAM_STAGE
+FZ_MG           equ G_DX_LIST+$300  ; above the lower heads, below the HUD queue
+	else
+FZ_MG           equ G_TRAMP+$19c
+	endif
 FZ_MG_HN        equ FZ_MG           ; w: SS_HNEXT after the last record's shape (its column 0)
 FZ_MG_XW        equ FZ_MG+2         ; w: its w1 & $fff (x, width)
 FZ_MG_CL        equ FZ_MG+4         ; w: its w2 & $2000 (in front of tilemap 1)
@@ -2194,8 +2355,14 @@ FZ_MG_HV        equ FZ_MG+10        ; l: its head's SCB3 value in the set's head
 FZ_MG_ON        equ FZ_MG+14        ; b: merging on for this pass
 FZ_MG_T         equ FZ_MG+16        ; w: (a merge) the column's rows after it
 FZ_MG_G         equ FZ_MG+18        ; w: the gap's rows
-	if FZ_MG+20>$10fdb0
+	ifne VRAM_STAGE
+	if FZ_MG+20>FX_HQ
+	fail "column-merge state reaches the HUD queue"
+	endif
+	else
+	if FZ_MG+20>G_TRAMP+$1b0
 	fail    "FZ_MERGE's state past the checked RAM"
+	endif
 	endif
 	ifne FZ_MGDIAG
 FZ_MGN          equ $d00f38         ; l: (OVR_DIAG's RAM: not together) merges
@@ -2205,6 +2372,10 @@ FZ_MGC          equ $d00f3c         ; l: columns saved
 ; the VRAM data port, a4 the next head slot, a6 the set; d7 credit | $7fff.  Not merged:
 ; this piece the last one, rts (d2-d5, a0, a2-a6 kept); merged: on at fz_next.)
 fz_mg:
+	ifne VRAM_STAGE
+	tst.b   LOW_ALLOC                ; lower heads are stored outside the normal head array
+	bne.w   .inv
+	endif
 	swap    d7                      ; (these tests' cost: the shape's own charge refills)
 	subi.w  #FZU_MGC,d7
 	swap    d7
@@ -2255,14 +2426,20 @@ fz_mg:
 	cmpi.w  #FZ_MGGAP,d1
 	bhi.w   .new
 	add.w   d6,d0                   ; the column's rows after it
+	ifne VRAM_STAGE
+	cmpi.w  #16,d0                  ; SCB1 rows 16..31 back the logical tilemaps
+	else
 	cmpi.w  #32,d0
+	endif
 	bhi.w   .new
 	; merge: charge first (FZU_MG0 + 3 units a tile row of each column; the refill may
 	; leave: the record is then done again, nothing written)
 	addq.l  #4,sp                   ; (no return: on at fz_next)
 	btst    #13,d4                  ; behind tilemap 1: as spr_lo (the set flagged)
 	bne.s   .fr
+	ifeq VRAM_STAGE
 	st      SS_PRIO(a6)
+	endif
 	move.w  d1,-(sp)
 	swap    d7
 	subi.w  #LO_UNITS,d7
@@ -2308,7 +2485,11 @@ fz_mg:
 	andi.w  #$3fff,d1               ; to write of column 0
 	andi.w  #$3fff,d1
 	add.w   d1,d1
+	ifne VRAM_STAGE
+	jsr     lut_d1_a1
+	else
 	lea     (a2,d1.w),a1
+	endif
 	move.w  d5,d3                   ; d3 = the row step in the run (2 x columns)
 	add.w   d3,d3
 	btst    #15,d4                  ; y flip: from the last row, upwards
@@ -2404,7 +2585,7 @@ fz_split_anch:
 	sub.l   a1,d3
 	lsr.l   #4,d3                   ; the records left
 	subq.w  #1,d3
-	bmi.s   .x
+	bmi.w   .x
 	cmpi.w  #SPLN-1,d3
 	bls.s   .n
 	moveq   #SPLN-1,d3
@@ -2452,7 +2633,7 @@ fz_split_anch:
 	dbra    d1,.t
 .rn:	lea     FZ_RSZ(a1),a1
 	dbra    d3,.r
-	addi.w  #SPR_PB,d2
+	VIDEO_OPERAND add,MIN,d2
 	move.w  HAL_SPR_BEGG,d1
 	cmp.w   d1,d2
 	bhs.s   .y
@@ -2483,7 +2664,7 @@ fz_split_anch:
 HLN             equ 240                 ; pieces looked at, at most
 fz_hole_split:
 	cmpi.b  #4,FZD_ON
-	beq.s   .w
+	beq.w   .w
 	tst.b   FZD_ON
 	bne.w   .no
 	tst.w   FZ_OVFP                 ; (and FZ_OVFC)
@@ -2503,7 +2684,7 @@ fz_hole_split:
 	move.l  a1,FZD_WLO
 	clr.w   FZD_WACC
 	move.w  d1,d2
-	subi.w  #SPR_PB+4,d2            ; the room below S, the guard's 4 kept
+	VIDEO_OPERAND sub,MIN4,d2            ; the room below S, the guard's 4 kept
 	move.w  d2,FZD_WROOM
 	move.w  #HLN,FZD_WPC
 	move.b  #4,FZD_ON
@@ -2537,7 +2718,7 @@ fz_hole_split:
 	addq.l  #1,FZ_HLN
 	endif
 	move.w  FZD_WACC,d2
-	addi.w  #SPR_PB+4,d2            ; the lower run ends at SPR_PB
+	VIDEO_OPERAND add,MIN4,d2            ; the lower run ends at SPR_PB
 	cmp.w   d1,d2
 	bhs.s   .y
 	move.w  d2,d1
@@ -2680,7 +2861,7 @@ fz_hole_begin:
 	move.w  (a0,d1.w),d3            ; begun at the tail (S's end)?
 	cmp.w   HAL_SPR_BEGG,d3
 	bne.w   .x
-	subi.w  #SPR_PB+4,d3            ; the room below, the guard's 4 kept
+	VIDEO_OPERAND sub,MIN4,d3            ; the room below, the guard's 4 kept
 	move.w  d3,FZD_WROOM
 	clr.w   FZD_WACC
 	move.l  FZ_RECE,FZD_WP
@@ -2708,7 +2889,7 @@ fz_hole_bset:
 	addq.l  #1,FZ_HLN
 	endif
 	move.w  FZD_WACC,d2             ; the lower run's guard: height 0
-	addi.w  #SPR_PB+4,d2
+	VIDEO_OPERAND add,MIN4,d2
 	move.w  d2,d1
 	addi.w  #SCB3,d1
 	move.w  d1,-2(a3)
@@ -3065,8 +3246,12 @@ fz_pdh_\1\2\3:
 	andi.w  #$3fff,d0               ; w3: bit 13 set - the descriptor's map lacks it)
 	ori.w   #$2000,d0
 	add.w   d0,d0
+	ifne VRAM_STAGE
+	jsr     lut_d0_a3
+	else
 	lea     G_SPRLUT,a3
 	adda.w  d0,a3
+	endif
 	move.w  d6,d0                   ; the shadow's copy (slot x 96 + FXH_LUT)
 	lsl.w   #5,d0
 	move.w  d0,d1
@@ -3251,6 +3436,9 @@ fz_pdht:                                ; (HUD tables: pass 1 piece by piece wit
 ; the game's lookup RAM loader (0x2bbca: movea.l #lookup,a2 -> jsr here): the HUD cache's
 ; keys are stale once the tiles change
 fz_lutld:
+	ifne VRAM_STAGE
+	jmp     lut_stage
+	endif
 	addq.w  #1,FZ_LUTGEN
 	movea.l #G_SPRLUT,a2
 	rts
@@ -3472,7 +3660,7 @@ fz_gt_where:
 	lea     HAL_SPR_END,a0
 	move.w  RING_TOP,d0             ; the top run: RING_TOP - 1 .. U.START + 1
 	move.w  d0,d1
-	subi.w  #SPR_PB,d1              ; (no live set: down to SPR_PB)
+	VIDEO_OPERAND sub,MIN,d1              ; (no live set: down to SPR_PB)
 	tst.w   d5
 	bmi.s   .x
 	move.w  d5,d2
@@ -3494,12 +3682,12 @@ fz_gt_where:
 	move.w  d3,d0
 .m1:	move.w  (a0,d2.w),d3            ; L.END - 1 .. SPR_PB
 	move.w  d3,d4
-	subi.w  #SPR_PB,d4
+	VIDEO_OPERAND sub,MIN,d4
 	cmp.w   d1,d4
 	ble.s   .x
 	move.w  d3,d0
 	bra.s   .x
-.nol:	subi.w  #SPR_PB,d4              ; U.END - 1 .. SPR_PB
+.nol:	VIDEO_OPERAND sub,MIN,d4              ; U.END - 1 .. SPR_PB
 	cmp.w   d1,d4
 	ble.s   .x
 	move.w  d3,d0
@@ -3513,7 +3701,7 @@ fz_gt_where:
 fz_gt_lim:
 	movem.l d2-d3/a0,-(sp)
 	move.w  SS_HNEXT(a6),d1
-	move.w  #SPR_PB-1,d0
+	VIDEO_OPERAND move,GUARD,d0
 	lea     HAL_SPR_ST,a1
 	lea     HAL_SPR_START,a0
 	moveq   #NSPRSETS-1,d2
@@ -3809,4 +3997,603 @@ fz_gt_fin:
 	move.w  #-1,HAL_SPR_W
 	clr.l   HAL_SPR_RA5
 	rts
+	endif
+
+	ifne VRAM_STAGE
+CITY_LAYOUT_PENDING equ LAY_SETS+2
+city_layout_default:
+	sf      BG_COVERED
+	sf      CITY_LAYOUT_PENDING
+	lea     city_wide,a0
+	bra.w   city_set_layout
+city_layout_pending_check:
+	tst.b   CITY_LAYOUT_PENDING
+	beq.s   .done
+	tst.b   HAL_BG_HID
+	bne.s   .apply
+	jsr     bg_has_colour
+	bne.s   .done
+.apply:	bra.s   city_layout_on_clear
+.done:	rts
+city_layout_on_clear:
+	lea     city_wide,a0
+	cmpi.l  #CITY_PAGE,LUT_PAGES+4
+	bne.s   .choose
+	lea     city_narrow,a0
+.choose:
+	move.w  (a0),d0
+	cmp.w   LAY_MIN,d0
+	beq.s   .settled
+	; Original logic cannot be interrupted halfway through a buffer rebuild.
+	cmpi.b  #3,FZ_B0+FZB_ST
+	beq.s   .done
+	cmpi.b  #3,FZ_B1+FZB_ST
+	beq.s   .done
+	cmpi.b  #3,FZ_B2+FZB_ST
+	beq.s   .done
+	bsr.s   city_set_layout
+	jsr     fz_reset
+	jsr     bp_reset
+	jsr     hal_spr_layout_reset
+	st      TM_ANY
+	st      TM_ALL+1                ; rebuild every foreground column at its new address
+.settled:	sf CITY_LAYOUT_PENDING
+.done:	rts
+city_set_layout:
+	lea     BG_SOLID_SHOWN,a1
+	moveq   #BG_COLS-1,d0
+.clear:	clr.l   (a1)+
+	dbra    d0,.clear
+	lea     LAY_MIN,a1
+	moveq   #16,d0
+.copy:	move.w  (a0)+,(a1)+
+	dbra    d0,.copy
+	rts
+city_layout macro
+lb	set 22+\2*(1+\1)
+rb	set lb+21
+	dc.w rb,rb+4,rb+8,rb-1,SCB3+rb,SCB2+rb,lb,SCB2+lb,SCB3+lb,SCB4+lb
+	dc.w (lb-22)*64,lb-1,SPR_PT-rb,SPR_PT-rb-1,\1+1,\1,\2
+	endm
+city_wide:	city_layout 24,2
+; City foreground covers the low objects in the destruction sequences. Keep
+; one lower strip per set and give the other columns to the visible bursts.
+city_narrow:	city_layout 1,3
+
+	include "city.inc"
+city_full macro
+city_full_\1_\2:
+    move.w  d5,d6
+    subi.w  #$776,d6
+    add.w   d6,d6
+    lea     city_index,a1
+    move.w  (a1,d6.w),d6
+    beq.w   fz_clip
+    adda.w  d6,a1
+    cmpi.w  #(\1<<8)+\2,(a1)+
+    bne.w   fz_clip
+    move.w  d4,d6
+    lsr.w   #8,d6
+    andi.w  #$df,d6
+    cmp.b   (a1),d6
+    bne.w   fz_clip
+    addq.l  #2,a1
+    ; The table returns the visible extent and the source displacement.
+    ; X/Y keep their sub-tile position, including partially visible edge tiles.
+    move.l  a0,-(sp)
+    lea     city_quant,a0
+    moveq   #0,d6
+    move.w  d3,d0
+    andi.w  #511,d0
+    move.b  (a0,d0.w),d6
+    lea     city_x_\1_\2,a0
+    move.w  (a0,d6.w),d5
+    beq.w   .empty\@
+    add.w   2(a0,d6.w),d3
+    lea     city_quant,a0
+    move.w  d2,d0
+    andi.w  #511,d0
+    move.b  (a0,d0.w),d6
+    lea     city_y_\1_\2,a0
+    move.w  (a0,d6.w),d4
+    beq.w   .empty\@
+    add.w   2(a0,d6.w),d2
+    movea.l (sp)+,a0
+    moveq   #0,d6
+    move.b  d5,d6                   ; visible columns
+    lsr.w   #8,d5
+    adda.w  d5,a1
+    moveq   #0,d1
+    move.b  d4,d1                   ; visible rows
+    lsr.w   #8,d4
+    adda.w  d4,a1
+    move.w  d1,d0
+    add.w   d0,d0
+    addq.w  #3,d0
+    mulu.w  d6,d0
+    addi.w  #68,d0                  ; setup, dispatch and refill margin
+    swap    d7
+    sub.w   d0,d7
+    bpl.s   .credit\@
+    jsr     spr_fast_refill
+.credit\@:
+    swap    d7
+    move.w  SS_HNEXT(a6),d0
+    sub.w   d6,d0
+    cmp.w   SS_HMIN(a6),d0
+    bge.s   .room\@
+    jmp     spr_go_drop
+.room\@:
+    move.w  d0,SS_HNEXT(a6)
+    ifne FZ_MERGE
+    move.w  #-1,FZ_MG_HN
+    endif
+    move.w  d0,d4
+    addi.w  #SCB3,d4
+    move.w  d4,(a4)+
+    neg.w   d2
+    lsl.w   #7,d2
+    addi.w  #(496<<7)&$ffff,d2
+    or.w    d1,d2
+    move.w  d2,SS_HVAL-SS_HADR-2(a4)
+    addi.w  #SCB4-SCB3,d4
+    move.w  d4,-2(a3)
+    lsl.w   #7,d3
+    move.w  d3,(a3)
+    lsl.w   #6,d0
+    moveq   #\2,d3
+    sub.w   d1,d3
+    lsl.w   #2,d3                   ; skip hidden rows in the next source column
+    subq.w  #1,d6
+    neg.w   d1
+    addq.w  #8,d1
+    lsl.w   #2,d1
+.col\@:
+    move.w  d0,-2(a3)
+    jmp     .rows\@(pc,d1.w)
+.rows\@:
+    rept 16
+    move.w  (a1)+,(a3)
+    endr
+    adda.w  d3,a1
+    addi.w  #64,d0
+    dbra    d6,.col\@
+    jmp     fz_next
+.empty\@:
+    movea.l (sp)+,a0
+    jmp     fz_next
+    endm
+	include "city_shapes.inc"
+; Only generated unscaled shapes with a nonwrapping lookup run reach this
+; path. Keep the original rectangle for row stride and flips, but allocate
+; only columns which reach the monitor. Partial edge tiles keep their origin.
+; Local words on the stack: first row, row count, y, first column, column
+; count, x, original height, original width. A0 and A5 are the fused iterator.
+fz_clip_axis:
+	andi.w  #511,d0
+	cmpi.w  #384,d0
+	blo.s   .right
+	subi.w  #512,d0
+.right:	sub.w   d0,d6
+	ble.s   .none
+	addi.w  #15,d6
+	lsr.w   #4,d6
+	cmp.w   d6,d1
+	bls.s   .left
+	move.w  d6,d1
+.left:	moveq   #0,d6
+	tst.w   d0
+	bpl.s   .done
+	move.w  d0,d6
+	neg.w   d6
+	andi.w  #$fff0,d6
+	add.w   d6,d0
+	lsr.w   #4,d6
+	sub.w   d6,d1
+.done:	rts
+.none:	moveq   #0,d1
+	rts
+
+fz_clip:
+	move.w  d3,d1
+	rol.w   #7,d1
+	andi.w  #7,d1
+	addq.w  #1,d1
+	move.w  d1,-(sp)                ; source width
+	move.w  d2,d0
+	rol.w   #7,d0
+	andi.w  #7,d0
+	addq.w  #1,d0
+	move.w  d0,-(sp)                ; source height
+	move.w  d3,d0
+	move.w  #320,d6
+	bsr.s   fz_clip_axis
+	tst.w   d1
+	ble.w   .outx
+	move.w  d0,-(sp)
+	move.w  d1,-(sp)
+	move.w  d6,-(sp)
+	move.w  6(sp),d1
+	move.w  d2,d0
+	move.w  #224,d6
+	bsr.s   fz_clip_axis
+	tst.w   d1
+	ble.w   .outy
+	move.w  d0,-(sp)
+	move.w  d1,-(sp)
+	move.w  d6,-(sp)
+	; The pretransposed streams carry the actual native attribute with each tile.
+	; Verify every runtime input before bypassing the paged lookup.
+	cmpi.w  #$776,d5
+	blo.w   .ordinary
+	cmpi.w  #$b40,d5
+	bhs.w   .ordinary
+	cmpi.l  #CITY_PAGE,LUT_PAGES+4
+	bne.w   .ordinary
+	move.w  d5,d6
+	subi.w  #$776,d6
+	add.w   d6,d6
+	lea     city_index,a1
+	move.w  (a1,d6.w),d6
+	beq.w   .ordinary
+	adda.w  d6,a1
+	move.w  d4,d6
+	andi.w  #$df00,d6               ; palette and flips (priority handled by selection)
+	lsr.w   #8,d6
+	cmp.b   2(a1),d6
+	bne.w   .ordinary
+	move.w  14(sp),d6
+	cmp.b   (a1),d6
+	bne.w   .ordinary
+	move.w  12(sp),d6
+	cmp.b   1(a1),d6
+	bne.w   .ordinary
+	; Native stream: two 12-cycle VRAM writes per cell, plus geometry,
+	; lookup checks, ring bookkeeping and the per-column address change.
+	move.w  2(sp),d0
+	lsl.w   #1,d0
+	addq.w  #4,d0
+	mulu.w  8(sp),d0
+	addi.w  #80,d0
+	bra.s   .charge
+.ordinary:
+	suba.l  a1,a1
+	; Charge the visible rectangle before changing any ring or VRAM state.
+	move.w  2(sp),d0
+	lsl.w   #2,d0
+	addq.w  #5,d0
+	mulu.w  8(sp),d0
+	addi.w  #100,d0
+.charge:	swap    d7
+	sub.w   d0,d7
+	bpl.s   .credit
+	jsr     hal_spr_refill
+	bmi.w   .late
+.credit:
+	swap    d7
+	move.w  SS_HNEXT(a6),d0
+	sub.w   8(sp),d0
+	cmp.w   SS_HMIN(a6),d0
+	blt.w   .full
+	move.w  d0,SS_HNEXT(a6)
+	ifne FZ_MERGE
+	move.w  #-1,FZ_MG_HN            ; clipped heads have different origins and sizes
+	endif
+	move.w  d0,d6
+	addi.w  #SCB3,d6
+	move.w  d6,(a4)+
+	move.w  #496,d2
+	sub.w   4(sp),d2
+	lsl.w   #7,d2
+	or.w    2(sp),d2
+	move.w  d2,SS_HVAL-SS_HADR-2(a4)
+	addi.w  #SCB4-SCB3,d6
+	move.w  d6,-2(a3)
+	move.w  10(sp),d2
+	lsl.w   #7,d2
+	move.w  d2,(a3)
+	lsl.w   #6,d0                   ; destination SCB1
+	cmpa.w  #0,a1
+	beq.w   .general
+	move.w  12(sp),d6
+	mulu.w  6(sp),d6                ; first visible cell in column-major order
+	add.w   (sp),d6
+	lsl.w   #2,d6
+	lea     4(a1,d6.w),a1
+	move.w  2(sp),d2
+	move.w  12(sp),d3
+	sub.w   d2,d3
+	lsl.w   #2,d3                   ; omitted tail and prefix of the next column
+	neg.w   d2
+	addq.w  #8,d2
+	lsl.w   #2,d2                   ; enter the unrolled row copies
+	move.w  8(sp),d6
+	subq.w  #1,d6
+.stream:
+	move.w  d0,-2(a3)
+	jmp     .rows(pc,d2.w)
+.rows:
+	rept 8
+	move.w  (a1)+,(a3)
+	move.w  (a1)+,(a3)
+	endr
+	adda.w  d3,a1
+	addi.w  #64,d0
+	dbra    d6,.stream
+	lea     16(sp),sp
+	jmp     fz_next
+.general:
+	move.w  14(sp),d3               ; source row stride, in bytes
+	add.w   d3,d3
+	move.w  d4,d1
+	andi.w  #$1f00,d1
+	addi.w  #NPAL_SPR<<8,d1
+	move.w  (sp),d2                 ; first source row and column after flips
+	btst    #15,d4
+	beq.s   .row
+	move.w  12(sp),d2
+	subq.w  #1,d2
+	sub.w   (sp),d2
+	addq.w  #2,d1
+.row:	mulu.w  d3,d2
+	move.w  6(sp),d6
+	btst    #14,d4
+	beq.s   .col
+	move.w  14(sp),d6
+	subq.w  #1,d6
+	sub.w   6(sp),d6
+	addq.w  #1,d1
+.col:	add.w   d6,d6
+	add.w   d6,d2
+	add.w   d5,d5
+	movem.l d0-d2,-(sp)
+	move.w  d5,d0
+	jsr     lut_resolve
+	movem.l (sp)+,d0-d2
+	adda.w  d2,a1
+	moveq   #2,d5
+	btst    #14,d4
+	beq.s   .dx
+	neg.w   d5
+.dx:	btst    #15,d4
+	beq.s   .dy
+	neg.w   d3
+.dy:	move.l  a0,-(sp)
+	move.w  12(sp),d6
+	subq.w  #1,d6
+.nextc:	move.w  d0,-2(a3)
+	movea.l a1,a0
+	move.w  6(sp),d2
+	subq.w  #1,d2
+.nextr:	move.w  (a0),d4
+	and.w   d7,d4
+	move.w  d4,(a3)
+	adda.w  d3,a0
+	move.w  d1,(a3)
+	dbra    d2,.nextr
+	adda.w  d5,a1
+	addi.w  #64,d0
+	dbra    d6,.nextc
+	movea.l (sp)+,a0
+	lea     16(sp),sp
+	jmp     fz_next
+.late:	swap    d7
+	lea     16(sp),sp
+	jmp     spr_go_late
+.full:	lea     16(sp),sp
+	jmp     spr_go_drop
+.outy:	lea     6(sp),sp
+.outx:	addq.l  #4,sp
+	jmp     fz_next
+
+
+; Classify a low-priority piece against the actual foreground rows in its
+; screen rectangle. Invisible pieces consume no hardware columns. Those that
+; can cross a foreground pixel use a separate set below BG1 in LSPC order.
+LOW_SOLID       equ G_DX_LIST+4     ; 21 masks, in the unused fused list workspace
+LOW_COVER       equ G_DX_LIST+$a0   ; rows with one or more nontransparent pixels
+LOW_SAVED       equ LOW_SOLID+84    ; normal ring cursor and lower bound
+LOW_ALLOC       equ LOW_SAVED+4     ; nonzero only during a redirected shape
+LOW_HEADS       equ G_DX_LIST+$100  ; per-set arrays of (SCB3 address, value)
+LOW_FLIPPED     equ LOW_ALLOC+1     ; published lower heads before a continuation
+LOW_FALLBACK    equ LOW_ALLOC+2     ; pool exhaustion counter
+LOW_HSTART      equ LOW_FALLBACK+4  ; head cursor before a shape performs its final clip
+	if LOW_HEADS+NSPRSETS*4*LOW_CAP>BG_SOLID_SHOWN
+	fail "lower head lists exceed the fused list workspace"
+	endif
+fz_low_piece:
+	tst.l   BG_WAIT+4               ; the front plane of the new scene must be classified first
+	beq.s   .ready
+	addq.l  #4,sp                   ; retry this piece when the new foreground is ready
+	jmp     spr_go_late
+.ready:
+	tst.l   FX1_PAT
+	bne.s   .classify
+	tst.b   HAL_BG_HID
+	bne.s   .classify
+	rts
+.classify:
+	movem.l d0-d6/a0-a2,-(sp)
+	swap    d7
+	subi.w  #70,d7
+	bpl.s   .budget
+	moveq   #70,d0
+	jsr     hal_spr_refill
+	bmi.w   .late
+.budget:
+	swap    d7
+	move.w  d3,d6
+	lsr.w   #8,d6
+	lsr.w   #1,d6
+	andi.w  #7,d6
+	addq.w  #1,d6                   ; allocated width before shrink
+	move.w  d2,d4
+	lsr.w   #8,d4
+	lsr.w   #1,d4
+	andi.w  #7,d4
+	addq.w  #1,d4
+	lsl.w   #4,d4
+	andi.w  #511,d2
+	cmpi.w  #384,d2
+	blo.s   .y
+	subi.w  #512,d2
+.y:	add.w   d2,d4
+	subq.w  #1,d4
+	bmi.w   .invisible
+	cmpi.w  #224,d2
+	bge.w   .invisible
+	tst.w   d2
+	bpl.s   .t
+	moveq   #0,d2
+.t:	cmpi.w  #223,d4
+	ble.s   .b
+	move.w  #223,d4
+.b:	add.w   HAL_BG_SY+2,d2
+	add.w   HAL_BG_SY+2,d4
+	lsr.w   #4,d2
+	lsr.w   #4,d4
+	sub.w   d2,d4
+	addq.w  #1,d4
+	moveq   #1,d1
+	lsl.l   d4,d1
+	subq.l  #1,d1
+	rol.l   d2,d1                   ; conservative row mask (also covers shrunken pieces)
+	move.w  d6,d4
+	lsl.w   #4,d4
+	andi.w  #511,d3
+	cmpi.w  #384,d3
+	blo.s   .x
+	subi.w  #512,d3
+.x:	add.w   d3,d4
+	subq.w  #1,d4
+	bmi.w   .invisible
+	cmpi.w  #320,d3
+	bge.w   .invisible
+	tst.w   d3
+	bpl.s   .left
+	moveq   #0,d3
+.left:	cmpi.w  #319,d4
+	ble.s   .right
+	move.w  #319,d4
+.right:	add.w   HAL_BG_SX+2,d3
+	add.w   HAL_BG_SX+2,d4
+	lsr.w   #4,d3
+	lsr.w   #4,d4
+	sub.w   d3,d4
+	moveq   #0,d5                   ; union of occupied rows
+	move.l  d1,d2                   ; intersection of completely opaque rows
+	lea     HAL_BG_COLSLOT+32,a0
+.cols:	andi.w  #31,d3
+	moveq   #0,d0
+	move.b  (a0,d3.w),d0
+	cmpi.w  #BG_COLS,d0
+	bhs.s   .under
+	lsl.w   #2,d0
+	lea     LOW_COVER,a1
+	or.l    (a1,d0.w),d5
+	lea     LOW_SOLID,a1
+	and.l   (a1,d0.w),d2
+	addq.w  #1,d3
+	dbra    d4,.cols
+	and.l   d1,d5
+	beq.w   .done
+	cmp.l   d1,d2
+	beq.w   .invisible
+.under:
+	moveq   #0,d0
+	move.b  SS_LOW_USED(a6),d0
+	move.w  d0,d1
+	add.w   d6,d1
+	VIDEO_OPERAND cmp,CAP,d1
+	bhi.w   .full
+	move.w  SS_HNEXT(a6),LOW_SAVED
+	move.w  SS_HMIN(a6),LOW_SAVED+2
+	move.w  HAL_SPR_W,d1
+	VIDEO_OPERAND mulu,STRIDE,d1
+	addi.w  #23,d1                  ; bottom of the set, above its sentinel
+	move.w  d1,SS_HMIN(a6)
+	VIDEO_OPERAND add,CAP,d1
+	sub.w   d0,d1
+	move.w  d1,SS_HNEXT(a6)
+	move.b  d6,LOW_ALLOC
+	move.l  a4,LOW_HSTART
+	sub.w   d6,d1
+	addi.w  #SCB2,d1
+	move.w  d1,REG_VRAMADDR
+	move.w  d6,d0
+	subq.w  #1,d0
+.zoom:	move.w  #$0fff,REG_VRAMRW
+	dbra    d0,.zoom
+.done:	movem.l (sp)+,d0-d6/a0-a2
+	rts
+.full:	st      SS_PRIO(a6)
+	addq.l  #1,LOW_FALLBACK
+	bra.s   .done
+.invisible:
+	movem.l (sp)+,d0-d6/a0-a2
+	addq.l  #4,sp                   ; original piece fully concealed or outside the view
+	jmp     fz_next
+.late:	swap    d7
+	movem.l (sp)+,d0-d6/a0-a2
+	addq.l  #4,sp
+	jmp     spr_go_late
+
+fz_low_finish:
+	cmpa.l  LOW_HSTART,a4
+	beq.s   fz_low_cancel           ; the shape clipped all its columns
+	move.l  a0,-(sp)
+	move.w  HAL_SPR_W,d0
+	mulu.w  #4*LOW_CAP,d0
+	lea     LOW_HEADS,a0
+	adda.w  d0,a0
+	moveq   #0,d0
+	move.b  SS_LOW_HEADS(a6),d0
+	lsl.w   #2,d0
+	adda.w  d0,a0
+	subq.l  #2,a4                   ; keep low heads out of the upper ring reclaim list
+	move.w  (a4),(a0)+
+	move.w  SS_HVAL-SS_HADR(a4),(a0)
+	addq.b  #1,SS_LOW_HEADS(a6)
+	movea.l (sp)+,a0
+	moveq   #0,d0
+	move.b  LOW_ALLOC,d0
+	add.b   d0,SS_LOW_USED(a6)
+	subq.w  #2,d0
+	bmi.s   fz_low_cancel
+	move.w  SS_HNEXT(a6),d1
+	addi.w  #SCB3+1,d1
+	move.w  d1,REG_VRAMADDR
+.chain:	move.w  #$40,REG_VRAMRW
+	dbra    d0,.chain
+fz_low_cancel:
+	move.w  LOW_SAVED,SS_HNEXT(a6)
+	move.w  LOW_SAVED+2,SS_HMIN(a6)
+	sf      LOW_ALLOC
+	rts
+fz_low_flip:
+	move.w  HAL_SPR_SHOWN,d0
+	bmi.s   .new
+	moveq   #0,d2
+	move.b  SS_LOW_HEADS(a6),d2
+	subq.w  #1,d2
+	bmi.s   .new
+	mulu.w  #4*LOW_CAP,d0
+	lea     LOW_HEADS,a0
+	adda.w  d0,a0
+.hide:	move.w  (a0)+,(a4)
+	move.w  #0,(a3)
+	addq.l  #2,a0
+	dbra    d2,.hide
+.new:	moveq   #0,d2
+	move.b  SS_LOW_HEADS(a5),d2
+	subq.w  #1,d2
+	bmi.s   .done
+	move.w  d6,d0
+	mulu.w  #4*LOW_CAP,d0
+	lea     LOW_HEADS,a0
+	adda.w  d0,a0
+.show:	move.w  (a0)+,(a4)
+	move.w  (a0)+,(a3)
+	dbra    d2,.show
+.done:	rts
 	endif

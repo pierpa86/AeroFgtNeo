@@ -35,6 +35,22 @@ class RomError(Exception):
     pass
 
 
+def load_system_tiles(path):
+    """Read only the three reserved prefixes, from a Goal! Goal! Goal! set or prefix archive."""
+    parts = {}
+    with zipfile.ZipFile(path) as z:
+        for name, length, digest in (
+                ("209-s1.s1", 0x300 * 32, "884bddf60400878d23ad52aaa3e4a1e3ca7102d6"),
+                ("209-c1.c1", 0x3a * 64, "77f8478f3d75c60dcbb14bee114ec07137dfece2"),
+                ("209-c2.c2", 0x3a * 64, "9f0325a3d4bea26c8ba0f0764f38a87af0673e2b")):
+            with z.open(name) as f:
+                data = f.read(length)
+            if hashlib.sha1(data).hexdigest() != digest:
+                raise RomError("incorrect Goal! Goal! Goal! tiles in " + name)
+            parts[name] = data
+    return parts
+
+
 def _swap16(data):
     out = bytearray(len(data))
     out[0::2] = data[1::2]

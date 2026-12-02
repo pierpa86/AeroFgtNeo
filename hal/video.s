@@ -15,6 +15,9 @@
 
 ; ================================================================ prep
 hal_vid_prep:
+	ifne VRAM_STAGE
+	jsr     city_layout_pending_check
+	endif
 	ifne HAL_DIAG
 	bsr     hal_vpos
 	move.w  d0,HAL_DBG_PREP
@@ -106,6 +109,10 @@ hal_vid_early:
 	; then verify tilemap columns with the time left (text the game erases in
 	; place is only noticed this way); a stale one is converted at stage 2
 .scrub:
+	ifne VRAM_STAGE
+	moveq   #0,d0                   ; every physical tilemap writer already marks its block
+	rts
+	else
 	ifeq DIRECT-1
 	tst.b   HAL_SCH_BUSY            ; (hal/sched.s: the game busy - its time rather;
 	bne.w   .x                      ; the writers' marks find the changes, hal/tm.s)
@@ -126,6 +133,7 @@ hal_vid_early:
 	beq.w   .x
 	move.w  #2,HAL_EARLY_ST
 	rts
+	endif
 
 	ifeq DIRECT-1
 	; a conversion carried from the last slot first (this slot's flip shows it), no new
@@ -152,8 +160,10 @@ hal_vid_early:
 	bge.s   .w2
 	moveq   #COMMIT_LINES,d0
 .w2:	move.w  d0,HAL_RESV
+	ifeq VRAM_STAGE
 	moveq   #0,d0                   ; (hal/tx.s: tilemap-1 masks first: cheap, and a
 	jsr     hal_bg_maskwork         ; column waits shown whole meanwhile; the columns
+	endif
 	tst.b   FX1_DIRTY               ; showing nothing hidden)
 	beq.s   .w3
 	moveq   #TX_LINES,d0
@@ -187,7 +197,17 @@ WALK_TAIL       equ 1
 	endif
 	endif
 hal_vid_commit:
+	ifne VRAM_STAGE
+	move.b  d0,REG_PALBANK0         ; all colour writes are to the game bank
+	tst.b   BG_BLACK_CUT
+	beq.s   .normal
+	bsr     bg_has_colour
+	sne     BG_CUT_PAL
+.normal:
+	endif
+	ifeq VRAM_STAGE
 	bsr     hal_slip_log            ; the last frame's slips are final now
+	endif
 	clr.w   HAL_SLIP
 	tst.b   HAL_BG_RETROP           ; tilemap staleness found since the last commit
 	beq.s   .rp                     ; (logged as a range: hal/bg.s)
@@ -219,6 +239,22 @@ hal_vid_commit:
 	OVT     2
 	endif
 	ifeq DIRECT-1
+	ifne VRAM_STAGE
+	bsr     bg_white_flash
+	tst.b   BG_WHITE
+	bne.s   .palette
+	tst.b   G_BGSTG+BGSTG_ANY
+	beq.s   .palette
+	; During a white flash the new layout must land before the fade reveals it.
+	; In ordinary cuts the palettes (especially black text and sprites) go first.
+	move.w  G_PALETTE,d0
+	and.w   G_PALETTE+$200,d0
+	andi.w  #$6318,d0               ; high two bits of each RGB555 component
+	cmpi.w  #$6318,d0
+	bne.s   .palette
+	bsr     hal_bg_blast
+.palette:
+	endif
 	move.w  #PAL_TAIL,HAL_RESV      ; (after the flip: the palettes are the commit's
 	bsr     hal_pal_apply           ; part that can wait, its check keeps the lines
 	clr.w   HAL_RESV                ; the unchecked steps after it take)
@@ -284,7 +320,9 @@ hal_vid_commit:
 					; log is left
 	ifeq DIRECT-1
 	moveq   #1,d0                   ; (hal/tx.s) masks of the columns just blasted
+	ifeq VRAM_STAGE
 	jsr     hal_bg_maskwork
+	endif
 	endif
 	move.w  #BLAST_LINES+1,HAL_RESV ; rows out of view: not a slip when they wait
 	bsr     hal_bg_convert
@@ -294,10 +332,24 @@ hal_vid_commit:
 	tst.b   HAL_SCH_BUSY            ; (the game busy: its time rather; the idle-time
 	bne.s   .end                    ; verification stage still runs)
 	endif
+	ifeq VRAM_STAGE
 	bsr     hal_bg_scrub_more
+	endif
 	bra.s   .end
 .out:	bsr     hal_bg_blast
 .end:
+	ifne VRAM_STAGE
+	tst.b   HAL_BG_HID
+	beq.s   .placed
+	move.l  BG_WAIT,d0
+	or.l    BG_WAIT+4,d0
+	bne.s   .placed
+	moveq   #6,d0                   ; enough blank remains to reveal both prepared planes
+	bsr     hal_late_n
+	bne.s   .placed
+	bsr     hal_bg_place_reveal
+.placed:
+	endif
 	ifeq DIRECT-1
 	tst.b   FX1_DIRTY               ; (hal/tx.s: empty columns hidden, if there is time)
 	beq.s   .nd
@@ -307,16 +359,95 @@ hal_vid_commit:
 	jsr     hal_bg_l1hide
 .nd:
 	endif
+	ifne VRAM_STAGE
+	bsr     bg_cover
+	endif
 	tst.w   HAL_BG_APXN             ; columns showing approximated cells
 	beq.s   .ap
 	addq.l  #1,HAL_BG_APXF
 	bset    #1,HAL_SLIP+1
 .ap:
+	ifne VRAM_STAGE
+	tst.b   BG_CUT_PAL
+	beq.s   .display
+	tst.b   HAL_BG_HID
+	bne.s   .black
+	lea     HAL_PALDIRTY,a0         ; the new picture and all its colours are ready together
+	moveq   #15,d1
+.dirty:	tst.l   (a0)+
+	dbne    d1,.dirty
+	bne.s   .black
+	sf      BG_CUT_PAL
+	bra.s   .display
+.black:	move.b  d0,REG_PALBANK1
+.display:
+	endif
 	ifne HAL_DIAG
 	bsr     hal_vpos
 	move.w  d0,HAL_DBG_END
 	endif
 	rts
+
+	ifne VRAM_STAGE
+; Reveal the title behind the actual full-white flash emitted by the game. With
+; all 256 source pens white the two native planes can be rebuilt in active scan.
+; Other layers keep their own palettes. Restore the regular copier on release.
+bg_white_flash:
+	move.w  G_PALETTE,d0
+	and.w   G_PALETTE+$200,d0
+	andi.w  #$7fff,d0
+	cmpi.w  #$7fff,d0
+	bne.s   .fade
+	tst.b   BG_WHITE
+	bne.s   .check
+	tst.b   G_BGSTG+BGSTG_ANY
+	beq.w   .end
+.check:	lea     G_PALETTE,a0
+	moveq   #1,d2
+.plane:	moveq   #63,d1
+.pens:	move.l  (a0)+,d0
+	ori.l   #$80008000,d0
+	cmpi.l  #$ffffffff,d0
+	dbne    d1,.pens
+	bne.s   .fade
+	lea     G_PALETTE+$200,a0
+	dbra    d2,.plane
+	tst.b   BG_WHITE
+	bne.s   .hold
+	lea     PALETTES+NPAL_L1*32,a0  ; BG1 palettes 8..15 and BG0 variants 16..47
+	move.l  #$7fff7fff,d0
+	moveq   #19,d1
+.fill:
+	rept 16
+	move.l  d0,(a0)+
+	endr
+	dbra    d1,.fill
+	st      BG_WHITE
+	bra.s   .hold
+.fade:	tst.b   BG_WHITE
+	beq.w   .end
+	andi.w  #$6318,d0
+	cmpi.w  #$6318,d0
+	bne.s   .restore
+	lea     HAL_BG_PEND,a0
+	moveq   #15,d1
+.wait:	tst.l   (a0)+
+	dbne    d1,.wait
+	bne.s   .hold
+	tst.b   G_BGSTG+BGSTG_ANY
+	bne.s   .hold
+.restore:
+	sf      BG_WHITE
+	move.l  #$01010101,d0           ; restage every overridden background palette
+	bra.s   .mark
+.hold:	moveq   #0,d0
+.mark:	lea     HAL_PALDIRTY,a0
+	move.l  d0,(a0)
+	move.l  d0,4(a0)
+	move.l  d0,16(a0)
+	move.l  d0,20(a0)
+.end:	rts
+	endif
 
 ; ================================================================ slip log
 ; Every frame whose display may differ from the original's, kept at G_SLIPLOG (a gap
@@ -339,6 +470,7 @@ SL_N            equ ($700-SL_REC)/8
 
 ; At the start of the commit of slot k: log slot k-1 (HAL_SLIP), then the stale range
 ; found since the last commit (HAL_BG_RETROF .. k-1).  Clobbers d0-d3, a0-a1.
+	ifeq VRAM_STAGE
 hal_slip_log:
 	lea     G_SLIPLOG,a0
 	move.l  HAL_FRAMES,d1
@@ -402,6 +534,7 @@ hal_slip_log:
 	move.w  d0,(a1)
 .x:	rts
 
+	endif
 ; ================================================================ palette
 ; Original palette q (16 entries, q = entry >> 4) -> Neo palettes, see tools/gfx.py.
 ; Relevant q: 0..7 (tilemap 0), 16..23 (tilemap 1), 32..63 (sprites).
@@ -970,6 +1103,7 @@ hal_pal_fix:
 	endif
 
 ; Convert the dirty palettes until the deadline (inside the real vblank).
+	ifeq VRAM_STAGE
 hal_pal_convert:
 	lea     HAL_PALDIRTY,a5
 	moveq   #0,d2
@@ -1056,6 +1190,8 @@ hal_pal_convert:
 	bset    #0,HAL_SLIP+1
 	rts
 
+	endif
+
 ; which original palettes are displayed at all
 hal_pal_used:
 	dc.b    1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0
@@ -1065,6 +1201,9 @@ hal_pal_used:
 
 ; initial state: every relevant palette dirty
 hal_vid_init:
+	ifne VRAM_STAGE
+	jsr     city_layout_default
+	endif
 	bsr     hal_bg_init
 	bsr     hal_spr_init
 	bsr     hal_pal_alldirty

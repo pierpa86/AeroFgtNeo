@@ -66,14 +66,17 @@
 ; presumably the LSPC: it serves CPU accesses in slots); every write sequence here
 ; keeps them at least 12 cycles apart (measured with hal/vlab.s, 2026-10-11).
 ;
-; Neo sprite numbers:  1..21 tilemap 0 | 22..42 tilemap 1 | 43..380 the column ring.
-; Sprites behind tilemap 1 (colour bit 5 clear) get no Neo sprites
-; between the tilemaps: neither movie has one, and the columns go to the sets.  One
-; is put in front instead (wrong only where tilemap 1 covers it): SS_PRIO, a slip
-; when the set is shown (HAL_SPR_PRIN).
+; In stock mode the two tilemaps enclose a pool for objects with colour bit 5
+; clear. Objects which do not cross a foreground pixel can use the normal ring.
+; SS_PRIO records a visible-priority fallback when the lower set is full.
+; The legacy layout puts tilemap 1 immediately after tilemap 0.
 
 	ifeq SPR_RETAIN
+	ifne VRAM_STAGE
+NSPRSETS        equ 3               ; the city queues three sets in the standard work area
+	else
 NSPRSETS        equ 3               ; sets taking turns
+	endif
 	else
 NSPRSETS        equ 2               ; (hal/sprr.s: the frame waiting and the one in work)
 	endif
@@ -106,6 +109,8 @@ ANCH_LINES      equ 6               ; (spr_begin_anch: ~70 cycles an entry, list
 ; set state (3 x SS_SIZE at G_SPRBUF; the game's boot RAM test may overwrite it, so
 ; the ring's own state is in HAL variables and every use of this one is bounded)
 SS_PRIO         equ 0               ; byte: a sprite behind tilemap 1 was put in front
+SS_LOW_USED     equ 1               ; occupied low-priority columns in this hidden set
+SS_LOW_HEADS    equ 2               ; head count in its independent lower set
 SS_HNEXT        equ 4               ; word: next free column (allocated downwards)
 SS_HMIN         equ 8               ; word: the lowest column the conversion may take now
 SS_HOFF         equ 10              ; word: 2 x heads written
@@ -330,7 +335,11 @@ ring_spr_work:
 	or.b    (a1,d0.w),d1
 	beq.s   .w
 	addq.w  #1,d0
+	ifne VRAM_STAGE
+	cmp.w   LAY_SETS,d0
+	else
 	cmpi.w  #NSPRSETS,d0
+	endif
 	blo.s   .f
 .ok:	moveq   #0,d0                   ; Z set (no set free: waits for the flip)
 	rts
@@ -344,6 +353,14 @@ ring_spr_work:
 	rts
 .w:	move.w  d0,d1
 	bsr     hal_spr_left
+	if (VRAM_STAGE=1)&(FUSED=1)
+	cmpi.w  #3,LAY_SETS
+	bne.s   .ordinary_begin
+	; fz_go charges the deferred hole walk. The fused list has no end scan.
+	addi.w  #BEGIN_LINES+ANCH_LINES+1,d0
+	bra.s   .tail_budget
+.ordinary_begin:
+	endif
 	addi.w  #BEGIN_LINES+SCAN_LINES,d0      ; (+ the scan for the list's end)
 	ifeq DIRECT-1
 	ifne SPR_ANCH
@@ -353,6 +370,7 @@ ring_spr_work:
 	addq.w  #ANCH_LINES,d0          ; (hal/fz.s fz_hole_begin's: the same at most)
 	endif
 	endif
+.tail_budget:
 	tst.w   HAL_SPR_TAILU           ; in the commit: the work after a stop too (the
 	beq.s   .bt                     ; refills keep it back the same way)
 	addq.w  #(SPR_TAIL*16+767)/768,d0
@@ -467,10 +485,10 @@ ring_spr_work:
 ; (FZ_OVF, AUDIT 51) the state: in the idle stack's deep end (AUDIT 45's WATCH: no write
 ; to 0x10fc30..0x10fdaf), the bytes left between FZ_SHED's, the collision index's and
 ; FZ_MERGE's
-FZ_OVFP         equ $10fc3c         ; b: the set in work waits for its flip to go on
-FZ_OVFC         equ $10fc3d         ; b: the shown set goes on in this vblank
-FZ_OVFW         equ $10fc3e         ; w: that set
-FZ_OVFH         equ $10fd9a         ; w: its SS_HOFF at the flip (the heads it wrote)
+FZ_OVFP         equ G_TRAMP+$3c         ; b: the set in work waits for its flip to go on
+FZ_OVFC         equ G_TRAMP+$3d         ; b: the shown set goes on in this vblank
+FZ_OVFW         equ G_TRAMP+$3e         ; w: that set
+FZ_OVFH         equ G_TRAMP+$19a         ; w: its SS_HOFF at the flip (the heads it wrote)
 	ifne FZ_OVFDIAG
 FZ_OVFN         equ $d00f30         ; l: (OVR_DIAG's RAM: not together) overflows begun
 FZ_OVFOK        equ $d00f34         ; l: completed in the vblank
@@ -488,6 +506,26 @@ spr_ovfend:
 	move.w  FZ_OVFW,d0              ; (hal_spr_set: d0 x 4)
 	lea     REG_VRAMRW,a3
 	lea     REG_VRAMADDR,a4
+	ifne VRAM_STAGE
+	; Finish the lower heads emitted by this continuation after the regular flip.
+	move.l  d1,-(sp)
+	move.w  d0,d2
+	mulu.w  #4*LOW_CAP,d2
+	lea     LOW_HEADS,a0
+	adda.w  d2,a0
+	moveq   #0,d2
+	move.b  LOW_FLIPPED,d2
+	lsl.w   #2,d2
+	adda.w  d2,a0
+	moveq   #0,d2
+	move.b  SS_LOW_HEADS(a6),d2
+	sub.b   LOW_FLIPPED,d2
+	bra.s   .lowtest
+.low:	move.w  (a0)+,(a4)
+	move.w  (a0)+,(a3)
+.lowtest:	dbra    d2,.low
+	move.l  (sp)+,d1
+	endif
 	move.w  FZ_OVFH,d2
 	lea     SS_HADR(a6),a0
 	lea     SS_HVAL(a6),a1
@@ -605,6 +643,10 @@ hal_spr_begin:
 	move.w  d0,d7
 	bsr     hal_spr_set
 	sf      SS_PRIO(a6)
+	ifne VRAM_STAGE
+	clr.b   SS_LOW_USED(a6)
+	clr.b   SS_LOW_HEADS(a6)
+	endif
 	clr.w   SS_HOFF(a6)
 	clr.w   SS_ZN(a6)
 	move.w  HAL_SPR_GNEXT,HAL_SPR_BEGG
@@ -638,7 +680,7 @@ hal_spr_begin:
 	bne.s   .st
 	endif
 	move.w  HAL_SPR_GNEXT,d1        ; the ring empty: the tail left there (height 0)
-	cmpi.w  #SPR_PB,d1              ; chained again
+	VIDEO_OPERAND cmp,MIN,d1              ; chained again
 	bls.s   .st
 	ifeq DIRECT-1
 	cmp.w   RING_PT,d1
@@ -714,7 +756,7 @@ hal_spr_where:
 	move.w  #SPR_PT+1,d0
 	endif
 	tst.b   HAL_SPR_ORDN
-	beq.s   .go
+	beq.w   .go
 	move.w  HAL_SPR_GNEXT,d0
 	moveq   #0,d1
 	move.b  HAL_SPR_ORD,d1
@@ -724,7 +766,7 @@ hal_spr_where:
 	cmp.w   d0,d1
 	blo.s   .go
 	move.w  d0,d2                   ; room down to SPR_PB
-	subi.w  #SPR_PB,d2
+	VIDEO_OPERAND sub,MIN,d2
 	ifeq DIRECT-1
 	bsr.w   spr_where_down
 	endif
@@ -742,7 +784,7 @@ hal_spr_where:
 	move.w  HAL_SPR_PREV,d4         ; the two sets of a dense scene keep to the ring's
 	lsr.w   #2,d4                   ; ends, its room one run - else each that began at
 	add.w   d3,d4                   ; (1.5 x the last set's size + 16)
-	addi.w  #SPR_PB+8,d4
+	VIDEO_OPERAND add,MIN8,d4
 	cmp.w   d0,d4                   ; the top split by a few columns, cutting the room
 	bhs.s   .go                     ; in two, both short for the next, 2026-10-16)
 	move.w  d4,d0
@@ -864,7 +906,7 @@ spr_begin_anch:
 	addq.l  #8,a1
 	dbra    d3,.sa
 	rts
-.sb:	addi.w  #SPR_PB,d2
+.sb:	VIDEO_OPERAND add,MIN,d2
 	move.w  HAL_SPR_GNEXT,d0
 	cmp.w   d0,d2
 	bhs.s   .x
@@ -888,7 +930,7 @@ spr_split_anch:
 	addq.l  #8,a1
 	dbra    d3,.sa
 	rts
-.sb:	addi.w  #SPR_PB,d2
+.sb:	VIDEO_OPERAND add,MIN,d2
 	cmp.w   d1,d2
 	bhs.s   .x
 	move.w  d2,d1
@@ -953,7 +995,7 @@ hal_spr_lim:
 	blo.s   .t
 .b:
 	endif
-	move.w  #SPR_PB,d0
+	VIDEO_OPERAND move,MIN,d0
 	bra.s   .s
 .t:	addq.w  #1,d0
 .s:	move.w  d0,SS_HMIN(a6)
@@ -1034,7 +1076,7 @@ hal_spr_reclaim:
 	lea     HAL_SPR_START,a0
 	move.w  (a0,d0.w),d5
 	addi.w  #SCB3,d5
-	cmpi.w  #SCB3+SPR_PB,d5
+	VIDEO_OPERAND cmp,MINSC3,d5
 	bls.s   .o1
 	ifeq DIRECT-1
 	cmp.w   RING_S3T,d5
@@ -1068,7 +1110,7 @@ hal_spr_reclaim:
 	move.w  d3,(a3)
 	endr
 .hl:	move.w  (a0),d0                 ; the last
-	cmpi.w  #SCB3+SPR_PB,d0
+	VIDEO_OPERAND cmp,MINSC3,d0
 	bls.s   .hz
 	ifeq DIRECT-1
 	cmp.w   RING_S3T,d0
@@ -1106,9 +1148,9 @@ hal_spr_reclaim:
 .ht:	move.w  d7,d0                   ; one's top, 2026-10-14)
 	add.w   d0,d0
 	lea     HAL_SPR_END,a0
-	cmpi.w  #SPR_PB,(a0,d0.w)       ; (SPR_PB: if it reached it)
+	CMP_RING_INDEX       ; (SPR_PB: if it reached it)
 	bhi.s   .hp
-	move.w  #SCB3+SPR_PB,(a4)
+	VIDEO_OPERAND move,MINSC3,(a4)
 	move.w  #0,(a3)
 .hp:
 	endif
@@ -1123,7 +1165,7 @@ hal_spr_reclaim:
 	move.w  (a0)+,d1                ; xsize
 	cmpi.w  #7,d1
 	bhi.s   .zn
-	cmpi.w  #SPR_PB,d0
+	VIDEO_OPERAND cmp,MIN,d0
 	blo.s   .zn
 	ifeq DIRECT-1
 	cmp.w   RING_PT,d0
@@ -1171,7 +1213,7 @@ hal_spr_reclaim:
 .zt:
 	endif
 	move.w  HAL_SPR_SPG,d0
-	cmpi.w  #SPR_PB,d0
+	VIDEO_OPERAND cmp,MIN,d0
 	bls.s   .zg
 	ifeq DIRECT-1
 	cmp.w   RING_PT,d0
@@ -1231,7 +1273,7 @@ hal_spr_reclaim:
 	cmp.b   d0,d7
 	beq.s   .dx
 	move.w  HAL_SPR_SPG,d0
-	cmpi.w  #SPR_PB,d0
+	VIDEO_OPERAND cmp,MIN,d0
 	bls.s   .dx
 	cmp.w   RING_PT,d0
 	bhi.s   .dx
@@ -1468,7 +1510,11 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	jmp     .rend\@(pc,d2.w)
 .rj\@:	dc.w    -12,-24,-36,-48,-60,-72,-84,-96
 	rept 8
-	move.w  (a2,d3.w),d4            ; 14
+	ifne VRAM_STAGE
+	bsr.w   .lutword
+	else
+	move.w  (a2,d3.w),d4
+	endif            ; 14
 	and.w   d7,d4                   ; 4
 	move.w  d4,(a3)                 ; 8
 	add.w   a1,d3                   ; 4   (VRAM writes >= 12 cycles apart: hal_vram)
@@ -1479,6 +1525,9 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	dbra    d6,.col\@
 	bra.w   .ent
 	endm
+	ifne VRAM_STAGE
+.lutword: jmp    lut_word_d3
+	endif
 .cols:	COLS    addq.w
 .colsx:	COLS    subq.w
 
@@ -1704,7 +1753,11 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	jmp     (a0)
 	rept 8
 	andi.w  #$7ffe,d3               ; 8   (wraps)
-	move.w  (a2,d3.w),d4            ; 14
+	ifne VRAM_STAGE
+	bsr.w   .lutword
+	else
+	move.w  (a2,d3.w),d4
+	endif            ; 14
 	and.w   d7,d4                   ; 4
 	move.w  d4,(a3)                 ; 8
 	add.w   a6,d3                   ; 4   (VRAM writes >= 12 cycles apart)
@@ -1759,7 +1812,7 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	swap    d7
 	bra.w   .late
 .dc:	swap    d7
-	cmpi.w  #SPR_PB,SS_HMIN(a6)
+	CMP_RING_LIMIT
 	beq.w   .rst
 	ifeq FUSED-2
 	tst.b   HAL_SCH_BUSY            ; (hal/fz.s: the slot still to come and a complete
@@ -1791,7 +1844,7 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	endif
 	bne.s   .hdrop
 	move.w  HAL_SPR_BEGG,d1
-	cmpi.w  #SPR_PB,d1
+	VIDEO_OPERAND cmp,MIN,d1
 	bls.s   .hdrop
 	ifeq DIRECT-1
 	cmp.w   RING_TPM,d1
@@ -1942,7 +1995,7 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	move.w  #SPR_PT,d3
 	endif
 	sub.w   d1,d3                   ; room at the top now
-	subi.w  #SPR_PB,d2              ; room it had
+	VIDEO_OPERAND sub,MIN,d2              ; room it had
 	cmp.w   d2,d3
 	bgt.s   .rs1
 	bsr     hal_spr_anyc
@@ -2011,6 +2064,10 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	clr.w   SS_HOFF(a6)
 	clr.w   SS_ZN(a6)
 	sf      SS_PRIO(a6)
+	ifne VRAM_STAGE
+	clr.b   SS_LOW_USED(a6)
+	clr.b   SS_LOW_HEADS(a6)
+	endif
 	if (DIRECT=1)&(FUSED=0)
 	move.w  HAL_SPR_W,d0            ; (hal/dl.s: its entry table afresh)
 	jsr     dl_begin
@@ -2032,6 +2089,12 @@ COLS	macro                           ; \1: column step x2 (addq / subq)
 	addq.w  #1,HAL_SPR_DBGI         ; (diagnostics: restarts)
 	bra.w   .ent
 .late:
+	ifne VRAM_STAGE
+	tst.b   LOW_ALLOC
+	beq.s   .restored
+	jsr     fz_low_cancel
+.restored:
+	endif
 	ifeq FUSED-2
 	jmp     fz_gt_hud               ; (hal/fz.s: never, the game's pass has no budget;
 	endif                           ; if ever: the set complete as it is)
@@ -2160,7 +2223,11 @@ spr_go_ent	equ .ent                ; (for the shape routines)
 	move.w  d1,d6
 	addq.w  #3,d6
 	add.w   d5,d5                   ; lookup run
+	ifne VRAM_STAGE
+	jsr     lut_d5_a1
+	else
 	lea     (a2,d5.w),a1
+	endif
 	lsl.w   #6,d0                   ; column 0: tile 1 turned, tile 0
 	move.w  d0,-2(a3)
 	move.w  2(a1),d4
@@ -2304,10 +2371,22 @@ ring_spr_flip:
 	bsr     hal_spr_set
 	movea.l a6,a5                   ; the new set
 	move.w  SS_HOFF(a5),d1
+	ifne VRAM_STAGE
+	moveq   #0,d2
+	move.b  SS_LOW_HEADS(a5),d2
+	add.w   d2,d2
+	add.w   d2,d1
+	endif
 	move.w  HAL_SPR_SHOWN,d0
 	bmi.s   .t
 	bsr     hal_spr_set             ; a6: the old one
 	add.w   SS_HOFF(a6),d1
+	ifne VRAM_STAGE
+	moveq   #0,d2
+	move.b  SS_LOW_HEADS(a6),d2
+	add.w   d2,d2
+	add.w   d2,d1
+	endif
 .t:
 	ifeq DIRECT-1
 	ifne SPR_SHARE
@@ -2381,6 +2460,9 @@ ring_spr_flip:
 	endif
 	lea     REG_VRAMRW,a3
 	lea     REG_VRAMADDR,a4
+	ifne VRAM_STAGE
+	jsr     fz_low_flip
+	endif
 	lea     SS_HADR(a5),a0          ; show
 	lea     SS_HVAL(a5),a1
 	move.w  SS_HOFF(a5),d2
@@ -2458,6 +2540,9 @@ ring_spr_flip:
 	cmp.w   FZ_OVFW,d6              ; in this vblank)
 	bne.s   .ov0
 	move.w  SS_HOFF(a5),FZ_OVFH
+	ifne VRAM_STAGE
+	move.b  SS_LOW_HEADS(a5),LOW_FLIPPED
+	endif
 	sf      FZ_OVFP
 	st      FZ_OVFC
 .ov0:
@@ -2547,7 +2632,7 @@ spr_cut:
 	lea     HAL_SPR_START,a0
 	cmp.w   (a0,d0.w),d1            ; (none at all: nothing to cut)
 	bhs.s   .x
-	cmpi.w  #SPR_PB,d1
+	VIDEO_OPERAND cmp,MIN,d1
 	blo.s   .x
 	cmpi.w  #SPR_PT,d1
 	bhi.s   .x
@@ -2562,6 +2647,11 @@ spr_cut:
 ; The ring empty; its columns: SCB2 full size, SCB3 chained ($40) but SPR_PB (0).
 	ifeq SPR_RETAIN+RES
 hal_spr_init:
+	ifne VRAM_STAGE
+	bsr     hal_spr_layout_reset
+	bra     hal_spr_clear_counters
+hal_spr_layout_reset:
+	endif
 	else
 ring_spr_init:
 	endif
@@ -2582,14 +2672,24 @@ ring_spr_init:
 	clr.l   HAL_SPR_BLKN
 	lea     REG_VRAMRW,a3
 	move.w  #1,REG_VRAMMOD
-	move.w  #SCB2+SPR_PB,REG_VRAMADDR
-	move.w  #SPR_POOL-1,d1
+	ifne VRAM_STAGE
+	move.w  #SCB2+22,REG_VRAMADDR
+	move.w  #SPR_PB-22-1,d1
+.lz:	move.w  #$0fff,(a3)
+	dbra    d1,.lz
+	move.w  #SCB3+22,REG_VRAMADDR
+	move.w  #SPR_PB-22-1,d1
+.lh:	move.w  #0,(a3)
+	dbra    d1,.lh
+	endif
+	VIDEO_OPERAND move,MINSC2,REG_VRAMADDR
+	VIDEO_OPERAND move,POOL1,d1
 .s2:	move.w  #$0fff,(a3)
 	move.b  d0,REG_WATCHDOG
 	dbra    d1,.s2
-	move.w  #SCB3+SPR_PB,REG_VRAMADDR
+	VIDEO_OPERAND move,MINSC3,REG_VRAMADDR
 	move.w  #0,(a3)
-	move.w  #SPR_POOL-2,d1
+	VIDEO_OPERAND move,POOL2,d1
 .s3:	move.w  #$40,(a3)
 	move.b  d0,REG_WATCHDOG
 	dbra    d1,.s3
@@ -2598,6 +2698,11 @@ ring_spr_init:
 	clr.l   HAL_SPR_MIX
 	sf      HAL_SPR_DONE
 	clr.l   HAL_SPR_RA5
+	ifne VRAM_STAGE
+	clr.w   HAL_SPR_TAILU
+	rts
+hal_spr_clear_counters:
+	endif
 	clr.l   HAL_SPR_DROP
 	clr.l   HAL_SPR_LATE
 	clr.l   HAL_SPR_ZOOM
@@ -2620,7 +2725,10 @@ spr_lo_v:
 	bra.s   spr_lo
 spr_lo_z:
 	lea     spr_fast_jt+2048,a1
-spr_lo:	st      SS_PRIO(a6)
+spr_lo:
+	ifeq VRAM_STAGE
+	st      SS_PRIO(a6)
+	endif
 	swap    d7
 	subi.w  #LO_UNITS,d7
 	swap    d7

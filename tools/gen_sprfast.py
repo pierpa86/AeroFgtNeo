@@ -11,9 +11,8 @@ the charge, the column count, the lookup offset of every tile, the flip bits.
 
 hal_spr_go dispatches through spr_fast_jt (zoomed shapes: the table after it) with
     index = (w2 bits 13-15) << 6 | ysize << 3 | xsize     (x4 in the table)
-w2 bit 13 (colour bit 5) set = in front of tilemap 1; clear = behind it, which has no
-Neo sprites of its own: those entries go to spr_lo_v / spr_lo_z (hal/spr.s), which
-flag the set and continue in the same shape's routine (charging themselves).
+w2 bit 13 (colour bit 5) selects the side of tilemap 1. The stock fused
+renderer can redirect a low-priority shape into native slots below the foreground.
 
 In:  d2-d5 = attribute words w0-w3, a2 = lookup RAM, a3 = VRAM data port, a4 = next
      head, a6 = set state, d7 = credit (high word) / 0x7fff (low word).
@@ -48,6 +47,9 @@ if os.environ.get("AEROFGT_DIRECT", "0") == "1":
 
 
 
+# An atlas descriptor can share a tile index with another shape. Each writer
+# verifies the actual descriptor dimensions and palette before using its stream.
+CITY_SHAPES = {(8,8),(2,8),(8,6),(8,5),(7,8),(7,6),(5,3),(5,4),(5,6),(7,3),(8,3),(3,4),(4,3)}
 class Code:
     """Instructions with their cycles (the path the charge must bound)."""
 
@@ -96,12 +98,86 @@ def routine(ys, xs, fy, fx, zoom):
     c("\tcmpi.w  #$%04x,d5" % (0x4000 - rows * cols), 8)
     c("\tbls.s   .w", 10)
     c("\tjmp     spr_go_wrap")
+    if "--paged-lut" in sys.argv and FUSED and not zoom and (cols, rows) == (4, 1):
+        # The city shots share a one-row strip with one or two transparent
+        # trailing tiles. Read the actual lookup so stage changes remain safe.
+        c(".w:")
+        c("\tcmpi.w  #$240c,d5", 8)
+        c("\tblo.s   .whole", 10)
+        c("\tcmpi.w  #$241c,d5", 8)
+        c("\tbhi.s   .whole", 10)
+        c("\ttst.b   LOW_ALLOC", 16)
+        c("\tbne.s   .whole", 10)
+        c("\tmovea.l LUT_PAGES+4*$48,a1", 20)
+        c("\tmoveq   #$7f,d0", 4)
+        c("\tand.w   d5,d0", 4)
+        c("\tadd.w   d0,d0", 4)
+        c("\tmove.w  6(a1,d0.w),d6", 14)
+        c("\tandi.w  #$7fff,d6", 8)
+        c("\tcmpi.w  #$4000,d6", 8)
+        c("\tbne.s   .whole", 10)
+        whole_cost = c.cyc
+        c("\tmove.w  4(a1,d0.w),d6", 14)
+        c("\tandi.w  #$7fff,d6", 8)
+        c("\tswap    d7", 4)
+        c("\tsubi.w  #16,d7", 8)
+        c("\tbpl.s   .trim_ok", 10)
+        c("\tmoveq   #16,d0", 4)
+        c("\tjsr     spr_fast_refill")
+        c(".trim_ok:\tswap d7", 4)
+        c("\tifne FZ_MERGE")
+        c("\tmove.w  #-1,FZ_MG_HN", 20)  # its original four-column head was never allocated
+        c("\tendif")
+        c("\tcmpi.w  #$4000,d6", 8)
+        c("\tbne.s   .three", 10)
+        for kept, label in ((2, ""), (3, ".three:")):
+            c(label + "\tandi.w  #511,d3", 8)
+            if fx:
+                c("\taddi.w  #%d,d3" % (16 * (4 - kept)), 8)
+                c("\tandi.w  #511,d3", 8)
+            c("\tori.w   #$%04x,d3" % ((kept - 1) << 9), 8)
+            c("\tjmp     spv_0%d%d%d" % (kept - 1, fy, fx))
+        c.cyc = whole_cost
+        entry = ".whole:"
+    else:
+        entry = ".w:"
+    # Wide unscaled objects often straddle the screen during a building collapse.
+    # Keep the straight-line writer when every column and row contributes pixels.
+    if "--paged-lut" in sys.argv and FUSED and not zoom and (cols >= 3 or rows >= 3):
+        c(entry)
+        if not fx and not fy and (cols, rows) in CITY_SHAPES:
+            c("\tcmpi.w  #$776,d5", 8)
+            c("\tblo.s   .bounds", 10)
+            c("\tcmpi.w  #$b40,d5", 8)
+            c("\tbhs.s   .bounds", 10)
+            c("\tcmpi.l  #CITY_PAGE,LUT_PAGES+4", 28)
+            c("\tbne.s   .bounds", 10)
+            c("\ttst.b   LOW_ALLOC", 16)
+            c("\tbne.s   .bounds", 10)
+            c("\tjmp     city_full_%d_%d" % (cols, rows))
+            c(".bounds:")
+        if cols >= 3:
+            c("\tmove.w  d3,d0", 4)
+            c("\tandi.w  #511,d0", 8)
+            c("\tcmpi.w  #%d,d0" % (320 - 16 * (cols - 1)), 8)
+            c("\tblo.s   .full", 10)
+            # -1..-15 still contribute a partial tile in the first column.
+            c("\tcmpi.w  #497,d0", 8)
+            c("\tbhs.s   .full", 10)
+        else:
+            c("\tbra.s   .full", 10)
+        c(".edge:\ttst.b   LOW_ALLOC", 16)
+        c("\tbne.s   .full", 8)
+        c("\tjmp     fz_clip")
+        normal = ".full:"
+    else:
+        normal = entry
     if GAMETIME:
         k_at = len(c.lines)
-        c(".w:")
+        c(normal)
         c("SUBI"); c("MOVEK")       # (placeholders, replaced by nothing below)
     else:
-        c(".w:\tswap    d7                       ; charge it", 4)
+        c(normal + "\tswap    d7                       ; charge it", 4)
         k_at = len(c.lines)
         c("SUBI", 8)
         c("\tbpl.s   .c", 10)
@@ -172,9 +248,20 @@ def routine(ys, xs, fy, fx, zoom):
     c("\tandi.w  #$1f00,d1", 8)
     c("\taddi.w  #(NPAL_SPR<<8)+%d,d1" % (fy * 2 + fx), 8)
     c("\tadd.w   d5,d5                   ; lookup run", 4)
-    c("\tlea     (a2,d5.w),a1", 12)
+    if "--paged-lut" in sys.argv:
+        c("\tmoveq   #%d,d2" % (rows * cols - 1), 4)
+        c("\tjsr     lut_shape", 120)
+    else:
+        c("\tlea     (a2,d5.w),a1", 12)
     c("\tlsl.w   #6,d0                   ; SCB1 of column 0", 18)
-    for col in range(cols):
+    # Large zoomed rectangles use the same row program for each column. Keeping
+    # one copy leaves space in P1 for the unscaled edge path and its tables.
+    loop = "--paged-lut" in sys.argv and zoom and rows >= 5 and cols >= 5
+    if loop:
+        c("\tmoveq   #%d,d6" % (cols - 1), 4)
+        c(".column:")
+        cycle_start = c.cyc
+    for col in range(1 if loop else cols):
         c("\tmove.w  d0,-2(a3)", 12)
         sc = cols - 1 - col if fx else col
         # VRAM data writes at least 12 cycles apart (the LSPC drops one of two written
@@ -206,6 +293,10 @@ def routine(ys, xs, fy, fx, zoom):
                 c("\tmove.w  #0,(a3)", 12)
         if col < cols - 1:
             c("\taddi.w  #64,d0", 8)
+    if loop:
+        c("\t%s.l  #2,a1" % ("subq" if fx else "addq"), 8)
+        c("\tdbra    d6,.column", 14)
+        c.cyc += (cols - 1) * (c.cyc - cycle_start)
     c("\tjmp     %s" % ("fz_next" if FUSED else "spr_go_ent"), 12)
     total = c.cyc
     k = -(-((PRE_MAX_Z if zoom else PRE_MAX) + total + LO_EXTRA + MARGIN) // 16)

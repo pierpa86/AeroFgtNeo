@@ -59,3 +59,7 @@ SYSTEM_INT1         equ $c00438
 
 FRAME_PIXELS        equ 384*264     ; pixel clocks per frame (6 MHz)
 VFRAME_PIXELS       equ 81553       ; original frame (163105.5 cycles @10MHz) in 6 MHz ticks
+
+; Home menu in cartridge program ROM. The loader preselects the credit bootstrap.
+AES_PREPARE_AT  equ $e3100
+BOOT_CREDIT_TAG equ $10040c          ; between bootstrap stack and saved BIOS SP

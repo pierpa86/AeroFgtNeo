@@ -8,13 +8,10 @@
 ; each "slot" shows one block column and is re-assigned when the coarse x scroll moves
 ; (only the columns entering the screen are converted).
 ;
-; Conversions go through a RAM buffer per slot (G_BGBUF, the column's 32 SCB1 pairs),
-; so they can run at any time of the slot (idle time before the real vblank); the
-; real vblank only copies the buffers that changed (hal_bg_blast, ~1 line each).
-;
-; Change detection: a shadow of every block's w (HAL scratch RAM) is compared with the
-; tilemap a few columns per frame; a stale column is reconverted and verification
-; speeds up for a while (the game redraws whole screens at scene changes).
+; The stock-cart renderer stages SCB1 pairs in native VRAM. It writes hidden
+; columns ahead of time and publishes visible rows in the physical VBlank.
+; Every game writer marks the affected rows. The legacy RAM renderer verifies
+; a shadow of the tilemap during spare scanlines.
 ;
 ; Cells that are not part of a block (text written one character at a time by
 ; 0x129e on tilemap 1) are drawn on the fix layer while tilemap 1 is 8-pixel aligned.
@@ -24,7 +21,14 @@
 
 BG_COLS         equ 21
 SPR_L0          equ 1
+	ifne VRAM_STAGE
+LOW_CAP         equ 24              ; columns per sprite set between the two tilemaps
+LOW_STRIDE      equ LOW_CAP+1       ; permanent zero-height sentinel per set
+LOW_BANKS       equ 2               ; one bank per logical sprite set
+SPR_L1          equ 22+LOW_BANKS*LOW_STRIDE
+	else
 SPR_L1          equ 22              ; (sprite sets above it: hal/spr.s)
+	endif
 VIS_ROWS        equ 15              ; block rows covering the 224 visible lines
 COL_LINES       equ 10              ; scanlines to start a column: fix clear (~2.5) + 2 block rows
 ROWS2_LINES     equ 7               ; 2 block rows: <= 2 fix-layer blocks, each up to ~2470
@@ -36,7 +40,15 @@ SCRUB_FAST      equ 6               ; ... after a stale column was found
 BURST_FRAMES    equ 12
 BG_CAP          equ 3               ; (BG_CUTCAP) columns of a cleared layer converted a slot
 
-BG_SHADOW       equ G_HALSCRATCH    ; 2 layers x 32 columns x 32 words
+	ifne VRAM_STAGE
+BG_BUF_STRIDE   equ BG_COLS         ; only the 21 visible slots of each layer need staging
+	else
+BG_BUF_STRIDE   equ 32
+	endif
+
+	ifeq VRAM_STAGE
+BG_SHADOW       equ G_HALSCRATCH    ; legacy comparison copy
+	endif
 
 ; d0 = hash of the four cells of the block at a0 (TL); clobbers d1.  Shadow value for
 ; columns holding cells that are not game blocks (the top-right cell alone does not
@@ -96,7 +108,25 @@ hal_bg_layer_stale:
 .rn:
 	addq.l  #1,HAL_BG_RETRON
 	st      HAL_BG_RETROP
-.nr:	lea     HAL_BG_PEND,a0
+.nr:
+	ifne VRAM_STAGE
+	; A bank change or clear invalidates even rows waiting for the next transfer.
+	tst.b   HAL_BG_HID
+	beq.s   .discard
+	move.w  d7,d0
+	lsl.w   #2,d0
+	lea     BG_WAIT,a0
+	move.l  #(1<<BG_COLS)-1,(a0,d0.w)
+.discard:
+	lea     G_BGSTG,a0
+	move.w  d7,d0
+	lsl.w   #5,d0
+	adda.w  d0,a0
+	rept 8
+	clr.l   (a0)+
+	endr
+	endif
+	lea     HAL_BG_PEND,a0
 	move.w  d7,d0
 	lsl.w   #5,d0
 	adda.w  d0,a0
@@ -129,6 +159,7 @@ hal_bg_banks:
 ; Half a visible block row of one layer against the shadow: sample i (0 .. SAMP_N-1)
 ; is layer i & 1, half (i >> 1) & 1, visible block row i >> 2.  Slots being
 ; converted are left out.
+	ifeq VRAM_STAGE
 hal_bg_sample:
 	sf      HAL_BG_SKIP
 	move.w  HAL_BG_SAMP,d6
@@ -304,6 +335,7 @@ hal_bg_sample:
 .e2:	tst.w   d3
 	bne.w   .seg
 	bra.w   .ok
+	endif
 
 ; d7 = layer.  Track the scroll; re-assign slots when the first visible column moves.
 hal_bg_window:
@@ -428,6 +460,7 @@ hal_bg_scroll:
 	rts
 
 ; Verify a few slots against the tilemap (top-right cell of each block).
+	ifeq VRAM_STAGE
 hal_bg_scrub:
 	ifne BG_CUTCAP
 	tst.b   HAL_BG_CAPN             ; (BG_CUTCAP) a cleared layer reconverting: no
@@ -545,9 +578,10 @@ hal_bg_scrub1:
 	addq.w  #1,d0
 	bra.w   hal_bg_layer_stale
 .nx:	rts
-
+	endif
 
 ; d7 = layer, d4 = block column -> a0 = tilemap cell (row 0, col 2c+1), a1 = shadow column
+	ifeq VRAM_STAGE
 hal_bg_colptr:
 	lea     G_VRAM0+2,a0
 	lea     BG_SHADOW,a1
@@ -561,6 +595,7 @@ hal_bg_colptr:
 	lsl.w   #4,d0
 	adda.w  d0,a1
 	rts
+	endif
 
 ; ================================================================ commit
 ; Sprite positions (always, they are cheap); conversions later, under the deadline.
@@ -568,6 +603,7 @@ hal_bg_place:
 	ifne BG_SETSCR
 	bsr.w   hal_bg_hist             ; (BG_SETSCR) this slot's scroll on the history
 	endif
+hal_bg_place_reveal:                    ; geometry only; scroll history advances once per slot
 	moveq   #0,d7
 	bsr.w   .lay
 	ifeq DIRECT-1
@@ -580,6 +616,18 @@ hal_bg_place:
 	lea     HAL_BG_HID,a1           ; (BG_HIDECLR) hidden since the game cleared it: shown
 	tst.b   (a1,d7.w)               ; again once every column is converted (HAL_BG_PEND)
 	beq.s   .nh                     ; and blasted (G_BGSTG) - bit 3: the heads written
+	ifne VRAM_STAGE
+	move.l  BG_WAIT,d0
+	or.l    BG_WAIT+4,d0
+	bne.s   .nh
+	tst.b   BG_BLACK_CUT
+	beq.s   .show
+	bsr     bg_has_colour
+	beq.s   .nh
+	sf      BG_BLACK_CUT
+.show:
+	ori.b   #7,HAL_BG_POS+1         ; both rebuilt planes become visible at this commit
+	else
 	move.w  d7,d0
 	lsl.w   #5,d0
 	lea     HAL_BG_PEND,a1
@@ -592,6 +640,7 @@ hal_bg_place:
 	tst.l   (a2)+
 	dbne    d1,.hs
 	bne.s   .nh
+	endif
 	lea     HAL_BG_HID,a1
 	sf      (a1,d7.w)
 	bset    #3,(a0,d7.w)
@@ -632,7 +681,7 @@ hal_bg_place:
 	move.w  #SPR_L0,d3
 	tst.w   d7
 	beq.s   .s
-	move.w  #SPR_L1,d3
+	VIDEO_OPERAND move,FG,d3
 .s:	lea     HAL_BG_R,a0
 	moveq   #0,d6
 	move.b  (a0,d7.w),d6            ; R: slot of the first column
@@ -665,8 +714,15 @@ hal_bg_place:
 	tst.b   (a0,d7.w)               ; (hidden: no tiles)
 	bne.s   .yh
 	endif
+	ifne VRAM_STAGE
+	tst.b   BG_COVERED
+	bne.s   .yh
+	endif
 	ori.w   #32,d5
 .yh:
+	ifne VRAM_STAGE
+	move.b  HAL_BG_HID,BG0_OFF
+	endif
 	move.w  d3,d1
 	addi.w  #SCB3,d1
 	move.w  d1,(a3)
@@ -762,7 +818,21 @@ hal_bg_held:
 	sub.w   (a1,d2.w),d3            ; late by
 	beq.s   .x
 	cmpi.w  #2,d3
+	ifne VRAM_STAGE
+	bls.s   .history
+	; An older set is still on the monitor. Hold the geometry actually
+	; published with it while the incoming window still covers that view.
+	move.w  d7,d2
+	add.w   d2,d2
+	lea     HAL_BG_SX,a1
+	adda.w  d2,a1
+	move.w  (a1),d2
+	move.w  HAL_BG_SY-HAL_BG_SX(a1),d3
+	bra.s   .near
+.history:
+	else
 	bhi.s   .x
+	endif
 	ifne BG_SCRRING
 	moveq   #0,d2                   ; the entry: HAL_SCRI - late, mod 3
 	move.b  HAL_SCRI,d2
@@ -781,17 +851,23 @@ hal_bg_held:
 	lsl.w   #2,d2
 	adda.w  d2,a1                   ; the layer's pair
 	move.w  (a1),d2
+	move.w  2(a1),d3
+.near:	move.w  d2,-(sp)
 	sub.w   d0,d2
 	addq.w  #3,d2
+	andi.w  #511,d2
 	cmpi.w  #6,d2
-	bhi.s   .x
-	move.w  2(a1),d2
+	bhi.s   .reject
+	move.w  d3,d2
 	sub.w   d1,d2
 	addq.w  #3,d2
+	andi.w  #511,d2
 	cmpi.w  #6,d2
-	bhi.s   .x
-	move.w  (a1),d0
-	move.w  2(a1),d1
+	bhi.s   .reject
+	move.w  (sp)+,d0
+	move.w  d3,d1
+	bra.s   .x
+.reject: addq.l #2,sp
 .x:	movem.l (sp)+,d2-d3/a1
 	rts
 	endif
@@ -853,7 +929,7 @@ hal_bg_convert:
 	rts
 .n:	tst.b   (a5,d2.w)
 	beq.w   .nx
-	ifne BG_CUTCAP
+	if BG_CUTCAP*(1-VRAM_STAGE)
 	tst.b   HAL_BG_CAPN             ; (BG_CUTCAP) a cleared layer's columns: BG_CAP a slot
 	beq.s   .ncap                   ; (the layer is hidden, BG_HIDECLR: no deadline; the
 	move.w  HAL_FRAMES+2,d0         ; game keeps its frames - 6 lost a cut before)
@@ -880,8 +956,23 @@ hal_bg_convert:
 	sf      (a5,d2.w)               ; the rest is low priority
 	lea     HAL_BG_LOW,a0
 	st      (a0,d2.w)
-	bra.w   .nx
+	bra.s   .ready
 .fin:	sf      (a5,d2.w)
+.ready:
+	ifne VRAM_STAGE
+	; Hidden SCB1 already contains these rows. Retire the transfer now so the
+	; next blank can reveal both planes even if it is busy copying palettes.
+	tst.b   HAL_BG_HID
+	beq.s   .nx
+	lea     BG_DIRECT,a0
+	tst.b   (a0,d2.w)
+	beq.s   .nx
+	sf      (a0,d2.w)
+	lea     G_BGSTG,a0
+	sf      (a0,d2.w)
+	jsr     hal_bg_mask1            ; hidden: updates RAM masks only
+	bsr     bg_ack_visible
+	endif
 .nx:	addq.w  #1,d2
 	moveq   #3,d0
 	and.w   d2,d0
@@ -892,7 +983,7 @@ hal_bg_convert:
 	rts
 .stop:	moveq   #1,d0
 	rts
-	ifne BG_CUTCAP
+	if BG_CUTCAP*(1-VRAM_STAGE)
 .capped:
 	moveq   #0,d0                   ; (as done: the pending flags stay for the next slot)
 	rts
@@ -918,7 +1009,7 @@ hal_fix_clear:
 	move.w  d0,REG_VRAMADDR
 	lea     REG_VRAMRW,a0
 	rept 32
-	move.w  #0,(a0)
+	move.w  #FIX_BLANK,(a0)
 	endr
 	addq.w  #1,HAL_FIXCLR
 	cmpi.w  #40,HAL_FIXCLR
@@ -926,6 +1017,44 @@ hal_fix_clear:
 	clr.w   HAL_FIXUSED
 	move.w  #4,ccr
 .x:	rts
+
+; Decode the classified block. Single-cell changes retain the lossless raw-cell path.
+BG_DECODE macro
+	move.l  BG_ROWS_A,d1
+	move.l  BG_ROWS_B,d0
+	btst    d3,d0
+	bne.s   .other\@
+	btst    d3,d1
+	bne.s   .standard\@
+	moveq   #0,d0
+	bra.w   \2
+.standard\@:
+	move.w  a1,d1
+	addq.w  #1,d1
+	move.w  d1,REG_VRAMADDR
+	nop
+	nop
+	nop
+	nop
+	move.w  REG_VRAMRW,d0
+	bra.w   \1
+.other\@:
+	btst    d3,d1
+	bne.s   .raw\@
+	move.w  a1,d1
+	addq.w  #1,d1
+	move.w  d1,REG_VRAMADDR
+	nop
+	nop
+	nop
+	nop
+	move.w  REG_VRAMRW,d0
+	move.w  d0,d1
+	andi.w  #$7ff,d1
+	beq.w   \2
+.raw\@:
+	bsr     bg_fetch_row
+	endm
 
 ; d2 = layer*32 + slot: convert its block column into the sprite's SCB1 + shadow.
 ; Rows go visible-first: from the first visible block row (fixed per conversion in
@@ -1017,6 +1146,32 @@ hal_bg_column:
 	neg.w   d5
 	addi.w  #31,d5                  ; dbra count: rows left - 1
 	bsr     hal_bg_setrow
+	ifne VRAM_STAGE
+	move.l  BG_ROWS_A,d0
+	or.l    BG_ROWS_B,d0
+	bne.s   .rows
+	; A cleared column always maps to one SCB1 pair, including a nonblank bank-0 tile.
+	lea     HAL_BG_SUB,a3
+	move.w  8(a3),d0
+	swap    d0
+	move.w  #NPAL_L1<<8,d0
+	tst.w   d7
+	bne.s   .fill
+	moveq   #0,d1
+	move.b  16(a3),d1
+	addi.w  #NPAL_L0,d1
+	lsl.w   #8,d1
+	move.w  d1,d0
+.fill:
+	lea     BG_BOUNCE,a2
+	rept 32
+	move.l  d0,(a2)+
+	endr
+	clr.w   HAL_BG_CS             ; the complete column is in the bounce buffer
+	clr.b   HAL_BG_CD
+	bra.w   .end
+.rows:
+	endif
 	lea     HAL_BG_SUB,a3
 	tst.w   d7
 	bne.w   .s1
@@ -1029,8 +1184,14 @@ hal_bg_column:
 	bra.w   .b1
 
 	; ---- tilemap 0 block
-.b0:	move.w  2(a0),d0                ; w (TR)
-	move.w  d0,(a1)+                ; shadow
+.b0:
+	ifne VRAM_STAGE
+	BG_DECODE .standard0,.uniform0
+	endif
+	move.w  2(a0),d0                ; w (TR)
+	ifeq VRAM_STAGE
+	move.w  d0,(a1)+
+	endif                ; shadow
 	move.w  d0,d1
 	addq.w  #2,d1
 	cmp.w   (a0),d1                 ; TL = w+2
@@ -1041,6 +1202,7 @@ hal_bg_column:
 	subq.w  #2,d1
 	cmp.w   130(a0),d1              ; BR = w+1
 	bne.w   .odd
+.standard0:
 	moveq   #3,d1
 	and.w   d0,d1
 	bne.w   .h0
@@ -1113,8 +1275,14 @@ hal_bg_column:
 .hx:	rts
 
 	; ---- tilemap 1 block
-.b1:	BLKHASH                         ; tilemap 1 shadow: hash of the four cells
+.b1:
+	ifne VRAM_STAGE
+	BG_DECODE .standard1,.uniform1
+	endif
+	ifeq VRAM_STAGE
+	BLKHASH
 	move.w  d0,(a1)+
+	endif
 	move.w  2(a0),d0
 	move.w  d0,d1
 	addq.w  #2,d1
@@ -1126,6 +1294,7 @@ hal_bg_column:
 	subq.w  #2,d1
 	cmp.w   130(a0),d1
 	bne.w   .odd
+.standard1:
 	moveq   #3,d1
 	and.w   d0,d1
 	bne.w   .h1
@@ -1149,6 +1318,7 @@ hal_bg_column:
 	; ---- uniform blocks (all four cells w, w & 0x7ff = 0), else hal_bg_odd
 .uz0:	bsr.s   .uni
 	bne.s   .odd
+.uniform0:
 	move.w  d0,d1
 	rol.w   #5,d1
 	andi.w  #3,d1
@@ -1165,6 +1335,7 @@ hal_bg_column:
 	bra.s   .nb
 .uz1:	bsr.s   .uni
 	bne.s   .odd
+.uniform1:
 	move.w  d0,d1
 	rol.w   #5,d1
 	andi.w  #3,d1
@@ -1185,8 +1356,18 @@ hal_bg_column:
 	move.w  d0,d1
 	andi.w  #$7ff,d1
 .ux:	rts
-.odd:	bsr     hal_bg_odd
-.nb:	lea     256(a0),a0
+.odd:
+	ifne VRAM_STAGE
+	bsr     bg_fetch_row            ; shifted blocks can also enter the four-cell fallback
+	move.w  2(a0),d0
+	endif
+	bsr     hal_bg_odd
+.nb:
+	ifne VRAM_STAGE
+	lea     256(a1),a1              ; next row of the same column in native backing
+	else
+	lea     256(a0),a0
+	endif
 	addq.w  #1,d3
 	cmpi.w  #32,d3
 	bne.w   .nw
@@ -1235,8 +1416,12 @@ hal_bg_column:
 	; the real vblank.  G_BGSTG = rows staged (0: none) from HAL_BG_STGF on; rows
 	; that do not continue the staged run make it the whole column.  Clobbers d0-d1,
 	; a0-a1.
-.stage:	sub.b   HAL_BG_CD,d0
+.stage:
+	sub.b   HAL_BG_CD,d0
 	beq.s   .sx
+	ifne VRAM_STAGE
+	bsr     bg_stage_rows
+	endif
 	lea     G_BGSTG,a0
 	lea     HAL_BG_STGF,a1
 	move.b  (a0,d2.w),d1
@@ -1258,9 +1443,35 @@ hal_bg_column:
 .sany:	st      BGSTG_ANY(a0)
 .sx:	rts
 
-; d3 = block row, d4 = column, d6 = slot, d7 = layer: point a0 (TL cell), a1 (shadow)
-; and a2 (the slot's buffer) at that row.  Clobbers d0.
+; D3 row, D4 world column, D6 slot, D7 layer. Set up row input and SCB1 output.
+; The stock renderer uses A1 for the physical row and A0 for the decoded four cells.
 hal_bg_setrow:
+	ifne VRAM_STAGE
+	move.w  d7,d1
+	lsl.w   #5,d1
+	add.w   d4,d1
+	lsl.w   #2,d1
+	lea     TM_BLOCK_A,a1
+	move.l  (a1,d1.w),BG_ROWS_A
+	lea     TM_BLOCK_B,a1
+	move.l  (a1,d1.w),BG_ROWS_B
+	move.w  d3,d0
+	lsl.w   #2,d0
+	lea     BG_BOUNCE,a2
+	adda.w  d0,a2
+	move.w  d3,d1
+	lsl.w   #8,d1
+	move.w  d4,d0
+	lsl.w   #2,d0
+	add.w   d0,d1
+	tst.w   d7
+	beq.s   .address
+	ori.w   #$2000,d1
+.address:
+	jsr     tm_address
+	movea.w d1,a1
+	lea     TM_BLOCK,a0
+	else
 	bsr     hal_bg_colptr
 	subq.l  #2,a0
 	move.w  d3,d0
@@ -1273,26 +1484,371 @@ hal_bg_setrow:
 	add.w   d6,d0
 	lsl.w   #5,d0
 	add.w   d3,d0
-	add.w   d0,d0
-	add.w   d0,d0                   ; (32 * layer + slot) * 128 + 4 * row
+	lsl.w   #2,d0
 	lea     G_BGBUF,a2
 	adda.w  d0,a2
+	endif
 	rts
 
 ; Copy the changed buffers into the slots' SCB1 (inside the real vblank), until the
 ; deadline (Z clear then: the rest waits).
+	ifne VRAM_STAGE
+BLAST_LINES     equ 7               ; 64 unrolled VRAM reads, SCB1 copy and mask hook
+	else
 	ifne OVR_FIX
 BLAST_LINES     equ 6               ; (4 let a column run to the deadline after a fade's
 	else                            ; palettes and the commit's tail overrun, 2026-10-17)
 BLAST_LINES     equ 4
 	endif
+	endif
 BGSTG_ANY       equ 64              ; (byte after the 64 flags: any flag set)
+	ifne VRAM_STAGE
+BG_VRAM         equ $6000          ; above sprite 380, below the FIX map at $7000
+BG_DIRECT       equ G_DX_BUF0+$700  ; staged runs already written into physically hidden SCB1
+BG0_OFF         equ BG_DIRECT+64    ; last committed height, distinct from next commit's request
+BG_WAIT         equ BG0_OFF+2       ; per layer: columns awaiting their first visible rows after clear
+BG_BLACK_CUT    equ BG_WAIT+8       ; cut started with black arcade background palettes
+BG_CUT_PAL      equ BG_BLACK_CUT+1  ; game palette is being rebuilt behind the black bank
+BG_WHITE        equ BG_CUT_PAL+1    ; both physical BG palettes currently show the source white flash
+BG_ROWS_A       equ $100284         ; scratch between TL/TR and BL/BR in TM_BLOCK
+BG_ROWS_B       equ $100288
+BG_BOUNCE       equ $10e28a        ; one column, through $10e309
+	if BG_VRAM+2*BG_COLS*64>FIXMAP
+	fail "background staging reaches the FIX tilemap"
+	endif
+BG_COVERED      equ BG_WHITE+1
+BG_SOLID_SHOWN  equ G_DX_LIST+$220  ; one committed opacity mask per foreground strip
+	if BG_SOLID_SHOWN+4*BG_COLS>LAY_MIN
+	fail "published masks overlap the hardware layout"
+	endif
+; Fully opaque foreground rows already supply every pixel. Stop the LSPC
+; counting the 21 rear strips against the same scanlines. The rear backing
+; and its scroll stay current for the first frame that uncovers it.
+bg_cover:
+	moveq   #0,d4
+	cmpi.w  #3,LAY_SETS
+	bne.s   .set
+	tst.w   HAL_BG_HID
+	bne.s   .set
+	cmpi.l  #(1<<BG_COLS)-1,FX1_PAT
+	bne.s   .set
+	lea     BG_SOLID_SHOWN,a0
+	move.l  (a0)+,d1
+	rept BG_COLS-1
+	and.l   (a0)+,d1
+	endr
+	move.l  FX1_WIN,d0
+	beq.s   .set
+	and.l   d0,d1
+	cmp.l   d0,d1
+	seq     d4
+.set:	cmp.b   BG_COVERED,d4
+	beq.s   .x
+	move.b  d4,BG_COVERED
+	moveq   #0,d0
+	tst.b   d4
+	bne.s   .heads
+	tst.b   HAL_BG_HID
+	bne.s   .heads
+	move.w  HAL_BG_SY,d0
+	addi.w  #496,d0
+	lsl.w   #7,d0
+	ori.w   #32,d0
+.heads:	move.w  #SCB3+SPR_L0,REG_VRAMADDR
+	move.w  d0,REG_VRAMRW
+	moveq   #0,d1
+	move.b  HAL_BG_R,d1
+	beq.s   .x
+	addi.w  #SCB3+SPR_L0,d1
+	move.w  d1,REG_VRAMADDR
+	move.w  d0,REG_VRAMRW
+.x:	rts
+
+; Z if all source background colours are black. Clobbers D0, D1 and D3.
+bg_has_colour:
+	; The first eight palettes belong to each plane. Bit 15 has no colour value.
+	move.l  a0,-(sp)
+	lea     G_PALETTE,a0
+	moveq   #1,d1
+.plane:
+	moveq   #63,d0
+.colour:
+	move.l  (a0)+,d3
+	andi.l  #$7fff7fff,d3
+	dbne    d0,.colour
+	bne.s   .found
+	lea     G_PALETTE+$200,a0
+	dbra    d1,.plane
+.found:
+	movea.l (sp)+,a0
+	tst.l   d3
+	rts
+
+; A1 is the native block, A0 the four-cell scratch. Allow 16 cycles before reading.
+bg_fetch_row:
+	move.w  a1,d1
+bg_cell set 0
+	rept 4
+	move.w  d1,REG_VRAMADDR
+	addq.w  #1,d1
+	nop
+	nop
+	nop
+	move.w  REG_VRAMRW,((bg_cell/2)*128+(bg_cell&1)*2)(a0)
+bg_cell set bg_cell+1
+	endr
+	rts
+
+; Publish only the rows produced by this conversion, in at most two contiguous runs.
+bg_stage_rows:
+	btst    #5,d2
+	beq.s   .stage
+	bsr     bg_classify_rows
+.stage:	movem.l d0-d6,-(sp)
+	move.w  d2,d6                   ; logical slot, including layer bit
+	moveq   #0,d4
+	move.b  d0,d4
+	move.w  d4,d5
+	move.w  d2,d1
+	btst    #5,d1
+	beq.s   .base
+	subi.w  #32-BG_COLS,d1
+.base:
+	lsl.w   #6,d1
+	addi.w  #BG_VRAM,d1
+	move.w  #1,REG_VRAMMOD
+	move.w  HAL_BG_CS,d3
+	moveq   #32,d0
+	sub.w   d3,d0
+	cmp.w   d4,d0
+	bls.s   .run
+	move.w  d4,d0
+.run:
+	sub.w   d0,d4
+	add.w   d3,d3
+	move.w  d1,d2
+	add.w   d3,d2
+	move.w  d2,REG_VRAMADDR
+	add.w   d3,d3
+	lea     BG_BOUNCE,a0
+	adda.w  d3,a0
+	lea     REG_VRAMRW,a1
+	add.w   d0,d0
+	add.w   d0,d0
+	neg.w   d0
+	lea     .copied(pc),a2
+	jmp     (a2,d0.w)
+	rept 64
+	move.w  (a0)+,(a1)
+	endr
+.copied:
+	moveq   #0,d3
+	move.w  d4,d0
+	bne.w   .run
+	cmpi.w  #BG_VRAM,d1             ; second run was already to visible SCB1
+	blo.w   .done
+	move.w  d6,d2
+	lea     BG_DIRECT,a0
+	tst.b   BG_WHITE                ; every background pen on screen is the same colour
+	bne.s   .hidden
+	btst    #5,d2
+	bne.s   .front
+	tst.b   BG0_OFF
+	beq.s   .ordinary
+	bra.s   .hidden
+.front:
+	move.l  FX1_PAT,d0
+	btst    d2,d0
+	bne.s   .ordinary
+.hidden:
+	lea     G_BGSTG,a1
+	tst.b   (a1,d2.w)
+	beq.s   .direct
+	tst.b   (a0,d2.w)
+	beq.s   .done                   ; an earlier run in the same column still needs the transfer
+.direct:
+	st      (a0,d2.w)
+	btst    #5,d2
+	beq.s   .mapped
+	moveq   #31,d0
+	and.w   d2,d0
+	lsl.w   #2,d0
+	lea     BG_SOLID_SHOWN,a1
+	clr.l   (a1,d0.w)               ; physical rows now differ from the last publication
+.mapped:
+	subi.w  #BG_VRAM-SPR_L0*64,d1
+	btst    #5,d6
+	beq.s   .physical
+	VIDEO_OPERAND add,DATA,d1
+.physical:
+	move.w  d5,d4
+	move.w  HAL_BG_CS,d3
+	moveq   #32,d0
+	sub.w   d3,d0
+	cmp.w   d4,d0
+	bls.w   .run
+	move.w  d4,d0
+	bra.w   .run
+.ordinary:
+	sf      (a0,d2.w)
+.done:
+	movem.l (sp)+,d0-d6
+	rts
+
+bg_classify_rows:
+	movem.l d0-d7/a0-a4,-(sp)
+	andi.w  #31,d2
+	lsl.w   #2,d2
+	lea     LOW_COVER,a2
+	lea     LOW_SOLID,a3
+	move.l  (a2,d2.w),d5
+	move.l  (a3,d2.w),d6
+	lea     BG_BOUNCE,a0
+	lea     BG_TRANSP,a1
+	move.w  HAL_BG_CS,d3
+	andi.w  #255,d0
+	subq.w  #1,d0
+.row:	move.w  d3,d4
+	lsl.w   #2,d4
+	lea     (a0,d4.w),a4
+	move.w  (a4)+,d1
+	move.w  (a4),d7
+	andi.w  #$f0,d7
+	bclr    d3,d6
+	tst.w   d7
+	bne.s   .high
+	cmpi.w  #BLK1_BASE,d1
+	blo.s   .bit
+	cmpi.w  #BLK1_BASE+$2000,d1
+	blo.s   .normal
+	cmpi.w  #UNI1_BASE,d1
+	blo.s   .bit
+	cmpi.w  #UNI1_BASE+16,d1
+	blo.s   .uniform
+	cmpi.w  #SOLID_BASE,d1
+	blo.s   .bit
+	cmpi.w  #SOLID_BASE+15,d1
+	blo.s   .opaque
+	bra.s   .bit
+.uniform:	move.w  d1,d4
+	andi.w  #15,d4
+	addi.w  #$4000,d4
+	bra.s   .look
+.high:	lsl.w   #8,d7
+	add.w   d7,d7
+	cmpi.w  #$2000,d1                ; shifted BG1 has tile numbers $10000..$11fff
+	bhs.s   .bit
+	move.w  d1,d4
+	addi.w  #$2000,d4
+	bra.s   .look
+.normal:	move.w  d1,d4
+	subi.w  #BLK1_BASE,d4
+.look:	lsr.w   #3,d4
+	lea     BG_OPAQUE,a4
+	btst    d1,(a4,d4.w)
+	beq.s   .bit
+.opaque:	bset    d3,d6
+.bit:	move.w  d1,d4
+	lsr.w   #3,d4
+	add.w   d7,d4
+	btst    d1,(a1,d4.w)
+	bne.s   .empty
+	bset    d3,d5
+	bra.s   .next
+.empty:	bclr    d3,d5
+.next:	addq.w  #1,d3
+	andi.w  #31,d3
+	dbra    d0,.row
+	move.l  d5,(a2,d2.w)
+	move.l  d6,(a3,d2.w)
+	movem.l (sp)+,d0-d7/a0-a4
+	rts
+
+bg_ack_visible:
+	btst    #5,d2
+	beq.s   .ack_mask
+	moveq   #31,d0
+	and.w   d2,d0
+	lsl.w   #2,d0
+	lea     LOW_SOLID,a0
+	move.l  (a0,d0.w),-(sp)
+	lea     BG_SOLID_SHOWN,a0
+	move.l  (sp)+,(a0,d0.w)
+.ack_mask:
+	lea     HAL_BG_PEND,a0
+	tst.b   (a0,d2.w)
+	bne.s   .done
+	lea     BG_WAIT,a0
+	btst    #5,d2
+	beq.s   .ack
+	addq.l  #4,a0
+.ack:
+	move.l  (a0),d0
+	bclr    d2,d0
+	move.l  d0,(a0)
+.done:
+	rts
+
+; Read only the dirty rows, keeping their original positions in BG_BOUNCE.
+; D0 is the packed staging strip, D2 the physical slot, A1 the dirty counts.
+bg_read_column:
+	movem.l d0-d5/a0-a2,-(sp)
+	lsl.w   #6,d0
+	addi.w  #BG_VRAM,d0
+	moveq   #0,d4
+	move.b  (a1,d2.w),d4
+	lea     HAL_BG_STGF,a1
+	moveq   #0,d3
+	move.b  (a1,d2.w),d3
+	lea     REG_VRAMADDR,a1
+.run:	lea     BG_BOUNCE,a0
+	move.w  d3,d2
+	add.w   d2,d2
+	move.w  d0,d1
+	add.w   d2,d1
+	add.w   d2,d2
+	adda.w  d2,a0
+	moveq   #32,d5
+	sub.w   d3,d5
+	cmp.w   d4,d5
+	bls.s   .count
+	move.w  d4,d5
+.count:	sub.w   d5,d4
+	; Each row is two words. Enter the unrolled loop at the first required row.
+	moveq   #32,d2
+	sub.w   d5,d2
+	mulu.w  #28,d2
+	lea     .rows(pc),a2
+	jmp     (a2,d2.w)
+.rows:
+	rept 64
+	move.w  d1,(a1)
+	addq.w  #1,d1
+	nop
+	nop
+	nop
+	move.w  2(a1),(a0)+
+	endr
+.end:
+	ifne (.end-.rows)-32*28
+	fail "dirty-row read stride"
+	endif
+	moveq   #0,d3
+	tst.w   d4
+	bne.w   .run
+	movem.l (sp)+,d0-d5/a0-a2
+	rts
+	endif
 hal_bg_blast:
 	lea     G_BGSTG,a1
 	tst.b   BGSTG_ANY(a1)
 	beq.w   .x
+	ifne VRAM_STAGE
+	moveq   #4,d0
+	else
 	moveq   #BLAST_LINES,d0         ; (the scan below takes up to ~1.3 lines: the
-	bsr     hal_late_n              ; check covers it and the first column)
+	endif
+	bsr     hal_late_n              ; check covers the scan and the first column
 	bne.w   .late
 	lea     G_BGSTG,a1
 	move.w  #1,REG_VRAMMOD
@@ -1309,19 +1865,51 @@ hal_bg_blast:
 .n:	tst.b   (a1,d2.w)
 	beq.w   .nx
 	moveq   #BLAST_LINES,d0
+	ifne VRAM_STAGE
+	lea     BG_DIRECT,a0
+	tst.b   (a0,d2.w)
+	beq.s   .nocache
+	moveq   #4,d0
+.nocache:
+	endif
 	bsr     hal_late_n
 	bne.w   .late
+	ifne VRAM_STAGE
+	lea     BG_DIRECT,a0
+	tst.b   (a0,d2.w)
+	beq.s   .buffered
+	sf      (a0,d2.w)
+	sf      (a1,d2.w)
+	jsr     hal_bg_mask1
+	bra.w   .published
+.buffered:
+	endif
 	moveq   #31,d1
 	and.w   d2,d1
 	addq.w  #SPR_L0,d1
 	btst    #5,d2
 	beq.s   .l0
-	addi.w  #SPR_L1-SPR_L0,d1
-.l0:	lsl.w   #6,d1                   ; the slot's SCB1
+	VIDEO_OPERAND add,DIST,d1
+.l0:
+	ifne VRAM_STAGE
 	move.w  d2,d0
+	btst    #5,d0
+	beq.s   .packed
+	subi.w  #32-BG_COLS,d0
+.packed:
+	endif
+	lsl.w   #6,d1                   ; the slot's SCB1
+	ifeq VRAM_STAGE
+	move.w  d2,d0
+	endif
+	ifne VRAM_STAGE
+	bsr     bg_read_column
+	lea     BG_BOUNCE,a0
+	else
 	lsl.w   #7,d0
 	lea     G_BGBUF,a0
-	adda.w  d0,a0                   ; its buffer
+	adda.w  d0,a0
+	endif
 	moveq   #0,d3
 	move.b  (a1,d2.w),d3            ; rows staged
 	sf      (a1,d2.w)
@@ -1347,6 +1935,10 @@ hal_bg_blast:
 	move.w  d1,REG_VRAMADDR
 	move.w  d3,d4
 	bsr.s   .cp
+	ifne VRAM_STAGE
+.published:
+	bsr     bg_ack_visible
+	endif
 .nx:	addq.w  #1,d2
 	moveq   #3,d0
 	and.w   d2,d0
@@ -1636,7 +2228,7 @@ hal_fix_clearcol:
 	addi.w  #FIXMAP,d0
 	move.w  d0,REG_VRAMADDR
 	moveq   #32-1,d1
-.w:	move.w  #0,REG_VRAMRW
+.w:	move.w  #FIX_BLANK,REG_VRAMRW
 	dbra    d1,.w
 .n:	addq.w  #1,d4
 	andi.w  #63,d4
@@ -1706,7 +2298,7 @@ hal_bg_init:
 	moveq   #BG_COLS-1,d1
 .z0:	move.w  #$0fff,REG_VRAMRW
 	dbra    d1,.z0
-	move.w  #SCB2+SPR_L1,REG_VRAMADDR
+	VIDEO_OPERAND move,FGSC2,REG_VRAMADDR
 	moveq   #BG_COLS-1,d1
 .z1:	move.w  #$0fff,REG_VRAMRW
 	dbra    d1,.z1

@@ -56,6 +56,9 @@ LOGO_TILES = 0x3a               # (UB_LOGO) the Universe BIOS splash logo: tiles
 LOGO_RELOC = 0x1cf0             # where the original's tiles 0..0x39 go (0x1cf0-0x1d71: never in a
                                 # stage's lookup table)
 LOGO_ROWS = (0x00, 0x0e, 0x1d, 0x2c)
+SYSTEM_C_END = 0x100
+SYSTEM_S_END = 0x300
+PLANE_RELOC = 0x2000            # empty in all ten stage lookup tables
 N_BLK = 0x2000
 N_UNI = 16
 L0_REMAP_PENS = (1, 14, 11)     # variant v (1..3) moves pen 15 onto L0_REMAP_PENS[v-1]
@@ -192,7 +195,7 @@ def decode_s(srom, code):
     return out
 
 
-def build(regions, c_size, s_size, log=None):
+def build(regions, c_size, s_size, log=None, system_tiles=None, fix_layout=None):
     """Return (c1, c2, s, info).  info carries the tables the HAL needs."""
     t8 = _unpack_tiles8(regions["tiles"])
     spr = _unpack_sprites(regions["sprites"])
@@ -219,7 +222,18 @@ def build(regions, c_size, s_size, log=None):
     import os
     if os.environ.get("AEROFGT_DIRECT", "0") == "1":
         put(SOLID_BASE, np.repeat(np.arange(1, 16, dtype=np.uint8), 256).reshape(15, 16, 16))
-    if os.environ.get("AEROFGT_UBLOGO", "0") == "1":
+    if system_tiles:
+        # Retain the previous plane aliases for the first 58 codes.
+        put(LOGO_RELOC, transparent_pens(spr[:LOGO_TILES]))
+        old_low = (logo_tiles() if os.environ.get("AEROFGT_UBLOGO") == "1"
+                   else transparent_pens(spr[:LOGO_TILES]))
+        put(PLANE_RELOC, old_low)            # old low codes in secondary lookup pages
+        put(PLANE_RELOC + LOGO_TILES, transparent_pens(spr[LOGO_TILES:SYSTEM_C_END]))
+        region[:SYSTEM_C_END * C_TILE] = 0
+        end = LOGO_TILES * C_TILE
+        for i, name in enumerate(("209-c1.c1", "209-c2.c2")):
+            region[i:end:2] = np.frombuffer(system_tiles[name], np.uint8)
+    elif os.environ.get("AEROFGT_UBLOGO", "0") == "1":
         # (UB_LOGO, 2026-10-19) the Universe BIOS splash draws its logo from the cartridge's tiles
         # 0x000-0x039 (14 x 4, rows 0x00, 0x0e, 0x1d, 0x2c; palettes 7 over 3, 2 px apart): the
         # original's player-plane tiles 0..0x39 move to LOGO_RELOC.. (aerofgt2neo.py patches the
@@ -238,6 +252,16 @@ def build(regions, c_size, s_size, log=None):
                                  transparent_pens(t8[slots[1:]])] +
                                 ([np.stack(hud)] if hud else [])))
     s = np.concatenate([s, np.zeros(s_size - len(s), np.uint8)])    # (unused: pen 0, transparent)
+    if fix_layout is not None:
+        mapping, _, _ = fix_layout
+        old = s.reshape(-1, 32)
+        new = np.zeros_like(old)
+        keep = (mapping >= SYSTEM_S_END) & (mapping < S_TILES)
+        keep[len(slots) + len(hud):] = False
+        new[mapping[keep]] = old[keep]
+        s = new.reshape(-1)
+        s[:SYSTEM_S_END * 32] = np.frombuffer(system_tiles["209-s1.s1"], np.uint8)
+        assert not s[0xfff * 32:].any()
     assert len(s) == s_size
 
     info = {"l0_variant": bytes(variant), "uni_variant": bytes(uvar), "l0_full16": full16,
@@ -387,6 +411,14 @@ def transparent_tiles(regions):
     return np.packbits(tr.reshape(-1, 8)[:, ::-1], axis=1).reshape(-1).tobytes()
 
 
+def opaque_background_tiles(regions):
+    """Foreground blocks, shifted blocks and uniform cells with no transparent pen."""
+    tiles = _unpack_tiles8(regions["tiles"])
+    groups = (blocks(tiles), shifted_blocks(tiles), tiles[::0x800])
+    opaque = np.concatenate([(group != 15).all(axis=(1, 2)) for group in groups])
+    return np.packbits(opaque, bitorder="little").tobytes()
+
+
 def hud_blank0(spr):
     """Sprite tile 0 (the HUD's empty cells) all transparent?"""
     return bool((spr[0] == 15).all())
@@ -426,3 +458,43 @@ def s_layout(t8):
         elif remap[t] == S_NONE and t8[t].tobytes() in seen:
             remap[t] = seen[t8[t].tobytes()]
     return slots, remap.astype(">u2").tobytes()
+
+
+def cartridge_fix_layout(regions, system_tiles):
+    """Keep the original HUD repertoire and glyph pages ahead of speculative BG cache entries."""
+    t8 = _unpack_tiles8(regions["tiles"])
+    slots, remap_bytes = s_layout(t8)
+    remap = np.frombuffer(remap_bytes, ">u2").copy()
+    extra, hud_bytes = hud_layout(t8, _unpack_sprites(regions["sprites"]))
+    hud = np.frombuffer(hud_bytes, ">u2").copy()
+    protected = set(hud)
+    # The original text writer changes the low byte of a cell to its character.
+    # Protect the glyph page in every graphics bank, and every measured mixed cell.
+    protected.update(remap[t] for t in s_preferred())
+    protected.update(remap[t] for t in range(len(t8)) if t % 0x800 < 0x100)
+    free = [i for i in reversed(range(SYSTEM_S_END, len(slots))) if i not in protected]
+    # Diagnostic builds can print hex with the donor font. Reclaim their old
+    # tail slots, leaving the final blank. Share bit-identical donor patterns.
+    occupied = len(slots) + len(extra)
+    spare = iter(list(range(occupied, S_TILES - 1)) + free)
+    donor = system_tiles["209-s1.s1"]
+    donor_by_pattern = {donor[i:i+32]: i // 32 for i in range(0, len(donor), 32)}
+    low = encode_s(transparent_pens(t8[slots[1:SYSTEM_S_END]])).reshape(-1, 32)
+    mapping = np.arange(S_TILES, dtype=np.uint16)
+    mapping[0] = 0xfff
+    for i, pattern in enumerate(low, 1):
+        donor_slot = donor_by_pattern.get(pattern.tobytes())
+        if donor_slot is not None:
+            mapping[i] = donor_slot
+            continue
+        dest = next(spare)
+        if dest < occupied:
+            mapping[dest] = S_NONE
+        mapping[i] = dest
+    for table in (remap, hud):
+        used = table < S_TILES
+        before = table[used]
+        table[used] = mapping[before]
+        if table is hud:
+            assert np.all(table[used] != S_NONE)
+    return mapping, remap.tobytes(), hud.tobytes()

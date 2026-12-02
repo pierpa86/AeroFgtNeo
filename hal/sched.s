@@ -100,12 +100,42 @@ sch_slot:
 	bsr.w   sch_yield               ; SCH_YLINE (no return then)
 	jsr     hal_vid_early
 	bra.w   .wvb
-.inp:	jsr     hal_inputs
-	cmpi.l  #1,HAL_FRAMES
-	ifne WALK_HOLD
-	beq.w   .end
+.inp:	ifne VRAM_STAGE
+	jsr     mvs_inputs
 	else
-	beq.s   .end
+	jsr     hal_inputs
+	endif
+	cmpi.l  #1,HAL_FRAMES
+	beq.w   .end
+	ifne VRAM_STAGE
+	; An idle game has finished its writes for this logical picture. Finish the
+	; hidden layers before delivering the next original VBlank during a black cut.
+	tst.b   HAL_SCH_BUSY
+	bne.s   .ready
+	tst.b   BG_BLACK_CUT
+	beq.s   .ready
+	tst.b   BG0_OFF
+	beq.s   .ready
+	move.l  BG_WAIT,d0
+	or.l    BG_WAIT+4,d0
+	beq.s   .ready
+	move.w  #SCH_HOLD_VPOS,d0
+	bsr     sch_dl
+	st      HAL_BG_P1
+	jsr     hal_bg_convert
+	sf      HAL_BG_P1
+	; Enter active scan before waiting for the next physical blank.
+.scan:	jsr     hal_vpos
+	cmpi.w  #240,d0
+	bhs.s   .scan
+	cmpi.w  #16,d0
+	blo.s   .scan
+	move.w  #SCH_DL_VPOS,d0
+	bsr     sch_dl
+.blank:	jsr     hal_vpos
+	cmpi.w  #242,d0
+	blo.s   .blank
+.ready:
 	endif
 	bsr     sch_ready
 	bne.w   .slow
@@ -118,6 +148,15 @@ sch_slot:
 	addq.l  #1,HAL_WHOLD            ; the list mixes two of its frames)
 	bra.s   .hold
 .hc:
+	endif
+	ifne VRAM_STAGE
+	cmpi.l  #CITY_PAGE,LUT_PAGES+4
+	bne.s   .usual
+	tst.b   FZ_OVFC                 ; the set on screen may only be touched in blank
+	bne.s   .usual
+	tst.w   HAL_SPR_W               ; begun but not finished for the next physical flip
+	bpl.s   .hold
+.usual:
 	endif
 	tst.b   HAL_SPR_DONE
 	bne.s   .end
@@ -296,6 +335,22 @@ sch_yield:
 ; not matter here), then far away until armed again.  Clobbers d0-d1.
 sch_arm:
 	move.w  #PHASE_LINE,d1
+	ifne VRAM_STAGE
+	tst.b   HAL_BG_WORK
+	beq.s   .arm
+	lea     HAL_BG_PEND,a0
+	moveq   #15,d0
+.pending:
+	tst.l   (a0)+
+	dbne    d0,.pending
+	beq.s   .arm
+	tst.b   HAL_BG_HID
+	beq.s   .visible
+	subi.w  #140,d1                  ; both clears can be prepared during the existing blackout
+.visible:
+	subi.w  #56,d1                  ; reserve conversion time for visible rows left over at the last commit
+.arm:
+	endif
 ; (sch_arml: at vpos d1)
 sch_arml:
 	move.w  #ACK_TIMER,REG_IRQACK   ; (one that came while the slot ran: dropped)
@@ -333,7 +388,7 @@ sch_boot:
 	clr.l   HAL_SCH_TIMN
 	bsr     sch_tramp
 	bsr     sch_arm
-	move.l  #$00d01000,sp           ; original boot SSP (relocated 0x1b1000)
+	move.l  #BOOT_SSP,sp           ; original boot SSP (relocated 0x1b1000)
 	moveq   #0,d0
 	moveq   #0,d1
 	move.w  #$2700,sr

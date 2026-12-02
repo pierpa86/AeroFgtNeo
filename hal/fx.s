@@ -1970,9 +1970,14 @@ bp_apply:
 	addq.w  #3,d2
 	andi.w  #$3fff,d4               ; tiles 0 and 1 of the lookup run
 	add.w   d4,d4
+	ifne VRAM_STAGE
+	jsr     lut_pair
+	andi.w  #$7fff,d3
+	else
 	move.w  (a5,d4.w),d3
 	andi.w  #$7fff,d3
 	move.w  2(a5,d4.w),d4
+	endif
 	andi.w  #$7fff,d4
 	move.w  d7,d0                   ; column 0: tile 1 turned, tile 0
 	lsl.w   #6,d0
@@ -2018,7 +2023,11 @@ bp_apply:
 	andi.w  #7,d0                   ; columns - 1
 	andi.w  #$3fff,d4
 	add.w   d4,d4
-	lea     (a5,d4.w),a4            ; the lookup run
+	ifne VRAM_STAGE
+	jsr     lut_d4_a4
+	else
+	lea     (a5,d4.w),a4
+	endif            ; the lookup run
 	move.w  d7,d6
 	lsl.w   #6,d6                   ; SCB1 of column 0
 	moveq   #0,d7                   ; the column
@@ -2170,9 +2179,14 @@ bp_apply_st:
 	addq.w  #3,d2
 	andi.w  #$3fff,d4
 	add.w   d4,d4
+	ifne VRAM_STAGE
+	jsr     lut_pair
+	andi.w  #$7fff,d3
+	else
 	move.w  (a5,d4.w),d3
 	andi.w  #$7fff,d3
 	move.w  2(a5,d4.w),d4
+	endif
 	andi.w  #$7fff,d4
 	move.w  d0,(a1)
 	move.w  d4,(a2)
@@ -2200,7 +2214,11 @@ bp_apply_st:
 	andi.w  #$ff03,d1
 	andi.w  #$3fff,d4
 	add.w   d4,d4
-	lea     (a5,d4.w),a6            ; the lookup run
+	ifne VRAM_STAGE
+	jsr     lut_d4_a6
+	else
+	lea     (a5,d4.w),a6
+	endif            ; the lookup run
 	moveq   #0,d4
 	btst    #2,d3
 	beq.s   .ck
@@ -2546,7 +2564,11 @@ fx_hud_take:
 	move.w  -2(a1),d0
 	andi.w  #$3fff,d0
 	add.w   d0,d0
+	ifne VRAM_STAGE
+	jsr     lut_d0_a3
+	else
 	adda.w  d0,a3
+	endif
 	lea     FXH_LUT(a4),a4
 	move.w  -8(a1),d0               ; ysize: entries - 1
 	rol.w   #7,d0
@@ -2843,7 +2865,11 @@ fx_hud_draw:
 	move.w  6(a0),d0
 	andi.w  #$3fff,d0
 	add.w   d0,d0
+	ifne VRAM_STAGE
+	jsr     lut_d0_a2
+	else
 	adda.w  d0,a2
+	endif
 	tst.w   FXH_COL+4(a1)           ; the same words and entries as shown?
 	beq.s   .chg
 	move.l  (a0),d0
@@ -2924,10 +2950,17 @@ fx_hud_draw:
 	move.w  d0,(a3)+
 	dbra    d4,.r
 	bra.s   .mk
-.bl:	move.w  d2,(a0)+                ; blank
+.bl:	ifne FIX_BLANK
+	moveq   #-1,d1                  ; four transparent FIX cells (tile $fff)
+	move.l  d1,(a0)+
+	move.l  d1,(a3)+
+	nop                             ; same size and cycles as the four word writes
+	else
+	move.w  d2,(a0)+
 	move.w  d2,(a0)+
 	move.w  d2,(a3)+
 	move.w  d2,(a3)+
+	endif
 	dbra    d4,.r
 .mk:	movea.l d3,a3
 	moveq   #1,d0                   ; (queued: written with this list's sprites)
@@ -3035,11 +3068,11 @@ fx_q_one:
 	bra.s   .d
 .k:	move.w  d0,-2(a3)               ; a clear
 	move.w  d1,d2
-.k0:	move.w  #0,(a3)
+.k0:	move.w  #FIX_BLANK,(a3)
 	dbra    d2,.k0
 	addi.w  #32,d0
 	move.w  d0,-2(a3)
-.k1:	move.w  #0,(a3)
+.k1:	move.w  #FIX_BLANK,(a3)
 	dbra    d1,.k1
 .d:	move.w  FX_QH,d0                ; dequeued
 	addq.w  #1,d0

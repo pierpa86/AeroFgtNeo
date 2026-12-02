@@ -1,23 +1,17 @@
 ; Not cycle-exact (AEROFGT_DIRECT=1): tilemap changes told by the game's writers instead
 ; of found by sampling (hal_bg_sample, ~2500 cycles a slot).
 ;
-; Only four routines write the tilemaps (traced over movie7 and the attract run): the
-; block writers 0x2c924 and 0x5e0c (one 16x16 block at A3), the block fill 0x81c8 (D0
-; block rows x D1 block columns from A3) and the clear 0x1250 (a whole layer).  Each
-; goes through a stub that marks what it writes (TM_DIRTY: per layer and block column a
-; bit per block row; TM_ALL: a layer cleared), then does what the patched instructions
-; did.  The slot's prep turns the marks into work (tm_apply): a cleared layer is
-; reconverted (hal_bg_layer_stale), a column in view with one changed row and nothing
-; being converted gets just that row (its conversion state set to the last of 32 rows:
-; R0, ROW), any other change in view reconverts the column.  Columns out of view need
-; nothing (converted when they come in).  The spare-time verification (hal_bg_scrub1)
-; stays.
+; The block writers ($2c924 and $5e0c), rectangle fill ($81c8), layer clear
+; ($1250) and individual character writes update the tilemap through these
+; hooks. TM_DIRTY records modified rows and TM_ALL requests a layer rebuild.
+; Only visible columns need conversion; the rest are built as they scroll in.
 
 TM_DIRTY        equ G_SPRRAM+$400   ; 2 x 32 l: per layer and block column, its rows
 TM_ALL          equ G_SPRRAM+$500   ; 2 b: layer cleared
 TM_ANY          equ G_SPRRAM+$502   ; b: anything marked
 
 ; a3 = a block's top-left cell: its row marked.  Keeps every register and SR.
+	ifeq VRAM_STAGE
 tm_mark:
 	move.w  sr,-(sp)
 	movem.l d0-d1/a0,-(sp)
@@ -65,35 +59,77 @@ tm_rect:
 	move.w  (sp)+,sr
 	rts
 
+	endif
+
 ; The writers' stubs (patched by tools/aerofgt2neo.py: jmp abs.l over the first
 ; instructions, which each stub does after marking).
 tm_blk1:
+	ifne VRAM_STAGE
+	bsr     tm_store_block
+	lea     256(a3),a3
+	rts
+	else
 	bsr.w   tm_mark                 ; 0x2c924
 	addq.w  #2,d0
 	move.w  d0,(a3)+
 	subq.w  #2,d0
 	jmp     $2c92a
+	endif
 tm_blk2:
+	ifne VRAM_STAGE
+	bsr     tm_store_block
+	lea     -256(a3),a3
+	addq.l  #4,sp
+	rts
+	else
 	bsr.w   tm_mark                 ; 0x5e0c
 	addq.w  #2,d0
 	move.w  d0,(a3)+
 	subq.w  #2,d0
 	jmp     $5e12
+	endif
 tm_clr0:
 	st      TM_ALL                  ; 0x1254: layer 0 cleared
 	st      TM_ANY
 	movea.l #G_VRAM0,a3
+	ifne VRAM_STAGE
+	bra     tm_zero_layer
+	else
 	jmp     $1264
+	endif
 tm_clr1:
 	st      TM_ALL+1                ; 0x125e: layer 1
 	st      TM_ANY
 	movea.l #G_VRAM1,a3
+	ifne VRAM_STAGE
+	bra     tm_zero_layer
+	else
 	jmp     $1264
+	endif
 tm_fill:
-	bsr.w   tm_rect                 ; 0x81c8
+	ifeq VRAM_STAGE
+	bsr.w   tm_rect
+	endif                 ; 0x81c8
 	movem.l d2-d7/a0-a2,-(sp)
 	movea.l TM_FILLPTR,a0
+	ifne VRAM_STAGE
+	move.w  -(a0),d7
+	move.w  d0,d6
+	lsl.w   #8,d6
+	subq.w  #4,d6
+	move.w  d1,d3
+	subq.w  #1,d3
+.col:	move.w  d0,d2
+	subq.w  #1,d2
+.row:	bsr     tm_flat_block
+	lea     256(a3),a3
+	dbra    d2,.row
+	suba.w  d6,a3
+	dbra    d3,.col
+	jmp     $81fc
+	else
 	jmp     $81d2
+	endif
 TM_FILLPTR      equ $100000+$ff8cd6-$fef000     ; (the original's 0xff8cd6, relocated)
 
 ; Prep (after the window): the marks into work.  Clobbers d0-d7, a0-a4.
@@ -101,14 +137,28 @@ tm_apply:
 	tst.b   TM_ANY
 	beq.w   .x
 	sf      TM_ANY
+	ifne VRAM_STAGE
+	tst.b   TM_ALL
+	beq.s   .maps
+	jsr     bg_has_colour
+	seq     BG_BLACK_CUT
+
+.maps:
+	endif
 	moveq   #0,d7                   ; layer
 .lay:	lea     TM_ALL,a0
 	tst.b   (a0,d7.w)
 	beq.s   .cols
 	sf      (a0,d7.w)
+	ifne VRAM_STAGE
+	move.w  d7,d0
+	lsl.w   #2,d0
+	lea     BG_WAIT,a0
+	move.l  #(1<<BG_COLS)-1,(a0,d0.w)
+	endif
 	move.w  HAL_FRAMES+2,d0
 	jsr     hal_bg_layer_stale      ; the whole layer again
-	ifne BG_CUTCAP
+	if BG_CUTCAP*(1-VRAM_STAGE)
 	addi.b  #BG_COLS,HAL_BG_CAPN    ; (BG_CUTCAP: its columns under the cap, hal_bg_convert;
 	clr.w   HAL_BG_BURST            ; no verification burst for a cleared layer)
 	endif
@@ -168,6 +218,19 @@ tm_apply:
 	cmpi.w  #BG_COLS,d3
 	bhs.w   .cn
 	st      HAL_BG_WORK
+	ifne VRAM_STAGE
+	tst.b   HAL_BG_HID
+	beq.s   .mapped
+	lea     BG_WAIT,a0
+	tst.w   d7
+	beq.s   .waiting
+	addq.l  #4,a0
+.waiting:
+	move.l  (a0),d0
+	bset    d3,d0
+	move.l  d0,(a0)
+.mapped:
+	endif
 	tst.b   (a3,d3.w)               ; being converted: all of it again
 	bne.s   .full
 	lea     HAL_BG_LOW-HAL_BG_PEND(a3),a0
@@ -211,3 +274,5 @@ tm_apply:
 	cmpi.w  #2,d7
 	blo.w   .lay
 .x:	rts
+
+	include "tile_storage.s"

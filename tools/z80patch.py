@@ -165,6 +165,8 @@ def patch(rom, build_dir, log):
         m[a] = RST_ADPCMB_HI
         note("adpcm-b")
     # shim + RST handlers (the original reset code runs from the shim: build/z80reset.inc)
+    with open(os.path.join(build_dir, "z80mode.inc"), "w") as f:
+        f.write("SLOT_HANDOFF equ %d\n" % (os.environ.get("AEROFGT_LEGACY_BRAM") != "1"))
     reset_include(mem, build_dir)
     rst = assemble(os.path.join(ROOT, "z80", "rst.s"), build_dir, "z80rst.bin")
     shim = assemble(os.path.join(ROOT, "z80", "shim.s"), build_dir, "z80shim.bin")
@@ -172,6 +174,23 @@ def patch(rom, build_dir, log):
     m[0x0008:0x0008 + len(rst)] = rst
     m[0x7800:0x7800 + len(shim)] = shim
     lst = shim_symbols(build_dir)
+    if os.environ.get("AEROFGT_LEGACY_BRAM") != "1" and os.environ.get("AEROFGT_DIRECT") == "1":
+        # Track $24 of the skipped ROM test uses ADPCM-B. Keep the driver's
+        # exact timer and decoder sequence, with both outputs off at power-on.
+        # The following 68K command $01 calls the ordinary stereo init.
+        start, end = 0x00c9, 0x020f
+        cold = 0x7800 + len(shim)
+        call = lst["rs_0017"]
+        assert m[call:call + 3] == bytes.fromhex("cd c9 00") and m[end - 1] == 0xc9
+        assert m[0x1ba:0x1bf] == bytes.fromhex("3e c0 fb d3 05") and cold + end - start <= 0x8000
+        m[cold:cold + end - start] = m[start:end]  # only relative branches within the routine
+        m[cold + 0x1bb - start] = 0                # YM $11, left/right enables
+        m[call + 1:call + 3] = cold.to_bytes(2, "little")
+        # Clear the old sample level before reconnecting stereo on command $01.
+        # Both immediate register/value pairs use the same timed write sequence.
+        assert bytes(m[i] for i in (0x1b0, 0x1bb, 0x1c6, 0x1d1)) == bytes.fromhex("11 c0 1b 00")
+        m[0x1b0], m[0x1bb], m[0x1c6], m[0x1d1] = 0x1b, 0, 0x11, 0xc0
+        note("mute cold ROM-test cue")
     m[0x0000:0x0003] = bytes([0xc3, lst["shim_reset"] & 0xff, lst["shim_reset"] >> 8])
     assert mem[0x66:0x69] == b"\xf5\xc5\xe5", "NMI entry changed"
     m[0x0066:0x0069] = bytes([0xc3, lst["shim_nmi"] & 0xff, lst["shim_nmi"] >> 8])

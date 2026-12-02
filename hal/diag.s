@@ -1,7 +1,7 @@
 ; Diagnostic builds only (AEROFGT_DIAG=1): on a fault, show the HAL's state on screen
 ; for hardware without a debugger.  Backdrop colour = fault code (1 red, 2 green,
-; 3 blue, 4 yellow, 5 magenta, 6 cyan, 7 white); fix layer (hex digits in S tiles
-; $ff0-$fff, put there by the builder for diagnostic builds): rows of
+; 3 blue, 4 yellow, 5 magenta, 6 cyan, 7 white); fix layer uses donor hex digits or the
+; legacy diagnostic font to print rows of
 ; "AAAA hex x 16 bytes" for the ranges in diag_list.
 DG_REGS         equ $d00f00             ; d0-d7/a0-a7 at the fault (free backup RAM)
 HAL_DG_J2       equ $d00f40             ; long: probe-2 table offset (x8) at fault 3
@@ -19,12 +19,15 @@ hal_diag_dump:
 	lea     .fc(pc),a3
 	move.w  (a3,d1.w),BACKDROP
 	move.w  .tc-.fc(a3,d1.w),d2             ; text colour: contrast with it
-	move.b  d0,REG_CRTFIX                   ; our S ROM: tiles $ff0-$fff = hex digits
+	move.b  d0,REG_CRTFIX                   ; cartridge hex digits
 	lea     $400000,a0                      ; fix palette 0
 	clr.w   (a0)+
 	moveq   #14,d1
 .pl:	move.w  d2,(a0)+
 	dbra    d1,.pl
+	ifne FIX_BLANK
+	move.w  BACKDROP,$400004        ; donor glyph background (pen 2)
+	endif
 	lea     REG_VRAMADDR,a0
 	lea     REG_VRAMRW,a1
 	move.w  #1,REG_VRAMMOD
@@ -34,7 +37,7 @@ hal_diag_dump:
 	dbra    d1,.hs
 	move.w  #FIXMAP,(a0)
 	move.w  #$500-1,d1
-.cl:	move.w  #$0000,(a1)
+.cl:	move.w  #FIX_BLANK,(a1)
 	move.b  d0,REG_WATCHDOG
 	dbra    d1,.cl
 	move.w  #32,REG_VRAMMOD                 ; along a row
@@ -52,7 +55,7 @@ hal_diag_dump:
 	move.w  d2,d0
 	bsr.s   .nib
 	dbra    d1,.a
-	move.w  #$0000,(a1)
+	move.w  #FIX_BLANK,(a1)
 	movea.l d4,a3
 	moveq   #15,d1
 .b:	move.b  (a3)+,d2
@@ -70,7 +73,15 @@ hal_diag_dump:
 .end:	move.b  d0,REG_WATCHDOG
 	bra.s   .end
 .nib:	andi.w  #$f,d0
+	ifne FIX_BLANK
+	addi.w  #$30,d0
+	cmpi.w  #$3a,d0
+	blo.s   .put
+	addq.w  #7,d0
+.put:
+	else
 	addi.w  #$ff0,d0
+	endif
 	move.w  d0,(a1)
 	rts
 .fc:	dc.w    $0000,$4f00,$20f0,$100f,$6ff0,$5f0f,$30ff,$7fff

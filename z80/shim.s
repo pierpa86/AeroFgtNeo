@@ -5,6 +5,7 @@
 ; sends 0x55 0xaa, then run the original driver's reset code with its RAM relocated
 ; from 0x7800 to 0xf800.
 
+	include "z80mode.inc"
 ORIG_NMI_CONT  equ $0069        ; original NMI handler after its 3 displaced pushes
 BIOS_STATE     equ $f900        ; BIOS-phase scratch (the original init clears RAM)
 BIOS_SP        equ $f980
@@ -50,7 +51,9 @@ shim_reset:
 	ld (BIOS_STATE),a
 	out ($0c),a
 	out ($08),a                 ; enable NMI
+	if SLOT_HANDOFF=0
 	ei
+	endif                       ; BIOS phase uses NMI only, arcade timer IRQ may still be pending
 bios_idle:
 	jr bios_idle
 
@@ -97,10 +100,15 @@ bios_nmi:
 	pop hl
 	pop af
 	retn
-.slot:	out ($0c),a
+.slot:
+	if SLOT_HANDOFF
+	jp park_slot
+	else
+	out ($0c),a
 	pop hl
 	pop af
 	retn
+	endif
 .reset:	out ($0c),a
 	pop hl
 	pop af
@@ -122,6 +130,48 @@ bios_nmi:
 	ld hl,game_reset
 	push hl
 	retn
+
+	if SLOT_HANDOFF
+park_slot:
+	di
+	ld sp,BIOS_SP
+	; Mute the SSG, FM and both ADPCM units before releasing the slot.
+	ld hl,.silence
+	ld b,(.silence_end-.silence)/3
+.mute:	ld c,(hl)
+	inc hl
+	call .ym_ready
+	ld a,(hl)
+	inc hl
+	out (c),a
+	call .ym_ready
+	inc c
+	ld a,(hl)
+	inc hl
+	out (c),a
+	djnz .mute
+	ld hl,.park_code
+	ld de,$fffb
+	ld bc,.park_end-.park_code
+	ldir
+	ld a,1
+	out ($08),a                 ; keep NMI enabled for the next cartridge
+	jp $fffb
+.park_code:
+	out ($0c),a                 ; acknowledge once PC is in Z80 work RAM
+	jp $fffd                    ; standard work-RAM loop through the slot ROM switch
+.park_end:
+.ym_ready:
+	in a,($04)
+	bit 7,a
+	jr nz,.ym_ready
+	ret
+.silence:
+	db 4,$27,$30, 4,$08,0, 4,$09,0, 4,$0a,0
+	db 4,$28,0, 4,$28,1, 4,$28,2, 4,$28,4, 4,$28,5, 4,$28,6
+	db 4,$10,1, 6,$00,$bf
+.silence_end:
+	endif
 
 ; the reset: the original power-on sequence, after the shim's own preamble
 game_reset:

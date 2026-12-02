@@ -467,7 +467,7 @@ gxsv:	bcs.s   .m
 ; set), computed; none: as they came.  GX_VERIFY: a side-effect-free scan of every slot
 ; with the original tests (0x2a1f6, 0x2a26a) first; its hit slot, or its d1/d3, compared
 ; (HAL_GX_MISS).
-GXB_BASE        equ $10fc40         ; the index: the idle stack's deep end, after G_TRAMP's 48
+GXB_BASE        equ G_TRAMP+$40         ; the index: the idle stack's deep end, after G_TRAMP's 48
                                     ; bytes (the stack's live top < 64 bytes; no write to
                                     ; 0x10fc30..0x10fdaf after the boot in 3 x 40k frames:
                                     ; work/play/fh/ramfree.lua WATCH)
