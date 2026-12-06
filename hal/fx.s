@@ -2926,7 +2926,7 @@ fx_hud_draw:
 	move.w  d1,d4
 .r:	move.w  (a2)+,d0
 	move.w  d0,(a4)+
-	andi.w  #$7fff,d0
+	andi.w  #$7fff-HUD_BLANK_BIT,d0 ; arcade flag and the reserved-logo build's blank alias
 	beq.s   .bl
 	subi.w  #HUD_T0,d0
 	cmpi.w  #HUD_TN,d0

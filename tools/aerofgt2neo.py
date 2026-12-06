@@ -493,6 +493,7 @@ def build_prom(regions, security, build_dir, log, assist=False, fix_layout=None)
                               ("UNI0_BASE", gfx.UNI0_BASE), ("UNI1_BASE", gfx.UNI1_BASE),
                               ("FIX_BLANK", 0xfff if fix_layout is not None else 0), ("BLANK_TILE", gfx.C_TILES_USED), ("UNIVAR", uniform_at),
                               ("S_REMAP", s_remap_at), ("S_TRANSP", gfx.S_TRANSP), ("gxv_at", gxv_at), ("GXV_MAPN", GXV_MAPN),
+                              ("HUD_BLANK_BIT", gfx.PLANE_RELOC if fix_layout is not None else 0),
                               ("HUD_STAB", HUD_STAB_AT), ("HUD_T0", gfx.HUD_T0), ("HUD_TN", gfx.HUD_TN),
                               ("BG_TRANSP", system_transparency if fix_layout is not None else bg_transp_at), ("BG_OPAQUE", BG_OPAQUE_AT),
                               ("SOLIDPEN", SOLIDPEN_AT), ("SOLID_BASE", gfx.SOLID_BASE),
@@ -838,6 +839,13 @@ def build_prom(regions, security, build_dir, log, assist=False, fix_layout=None)
         p[gxv_at:gxv_at + len(gxvel)] = gxvel
 
     if fix_layout is not None:
+        # The arcade writes tile zero for empty bombs, lives and score digits.
+        # The cartridge reserves zero for the BIOS logo. The first secondary
+        # plane alias is transparent and the FIX decoder ignores its bank bit.
+        for at in (0x2a66c, 0x2a6be, 0x2a7a0):
+            assert p[at:at + 4] == bytes.fromhex("36fc0000"), "HUD blank writer moved"
+            struct.pack_into(">H", p, at + 2, gfx.PLANE_RELOC)
+
         # The rank transition reads the whole second lookup, including descriptor
         # words past the ordinary tiles. Preserve those descriptors for the CPU
         # and give the stage loader its own translated view at the original cost.
@@ -855,6 +863,18 @@ def build_prom(regions, security, build_dir, log, assist=False, fix_layout=None)
                 word = (word & 0x8000) | (gfx.PLANE_RELOC + code)
             struct.pack_into(">H", p, dest + offset, word)
         struct.pack_into(">I", p, pointer, dest)
+
+        # The FIX fast path masks the blank alias bit at the same cycle cost as
+        # masking the arcade flag alone. Check every stage's HUD and message
+        # strip so a real code cannot alias a different visible FIX glyph.
+        for stage in range(LOOKUP_STAGES):
+            upper = struct.unpack_from(">I", p, LOOKUP_STAGES_AT + 16 * stage + 12)[0]
+            for first, end in ((0x24cf, 0x24f4), (0x3fc0, 0x4000)):
+                data = p[upper + 2 * (first - 0x2000):upper + 2 * (end - 0x2000)]
+                for (word,) in struct.iter_unpack(">H", data):
+                    code = word & 0x7fff
+                    masked = code & ~gfx.PLANE_RELOC
+                    assert code == masked or not gfx.HUD_T0 <= masked < gfx.HUD_T0 + gfx.HUD_TN
 
     # ---- vector table: keep the original exception vectors, take over reset/IRQs
     vec = list(struct.unpack(">64I", bytes(rom[:256])))

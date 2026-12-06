@@ -227,6 +227,7 @@ def build(regions, c_size, s_size, log=None, system_tiles=None, fix_layout=None)
         put(LOGO_RELOC, transparent_pens(spr[:LOGO_TILES]))
         old_low = (logo_tiles() if os.environ.get("AEROFGT_UBLOGO") == "1"
                    else transparent_pens(spr[:LOGO_TILES]))
+        assert not old_low[0].any(), "the HUD needs a transparent sprite at PLANE_RELOC"
         put(PLANE_RELOC, old_low)            # old low codes in secondary lookup pages
         put(PLANE_RELOC + LOGO_TILES, transparent_pens(spr[LOGO_TILES:SYSTEM_C_END]))
         region[:SYSTEM_C_END * C_TILE] = 0

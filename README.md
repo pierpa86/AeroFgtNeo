@@ -93,7 +93,7 @@ The converter preserves the previous HUD's 308 supported sprites and all tilemap
 
 ### Expected checksums
 
-The published candidate `out/aerofgtn.zip` has SHA-256 `b92096db85502cf1f3d93a318981fcf44410b9384f4d4c6819d72a43cd4cb0a1`. The builder fixes the ZIP entry order, timestamps, permissions and compression level. To reproduce the ZIP byte for byte, use the same DEFLATE implementation. The reference build used CPython 3.15.2 on Windows with zlib-ng 2.2.4, NumPy 2.5.5, Pillow 13.0.0, vasm 2.0f and `spf2ng.zip` as the security donor. With other compressors, verify the six extracted ROMs against the table below.
+The published candidate `out/aerofgtn.zip` has SHA-256 `ba5afa4727ef28739da03ee8b53b9f3745ca5381667e419c665cb180ba3286d8`. The builder fixes the ZIP entry order, timestamps, permissions and compression level. To reproduce the ZIP byte for byte, use the same DEFLATE implementation. The reference build used CPython 3.15.2 on Windows with zlib-ng 2.2.4, NumPy 2.5.5, Pillow 13.0.0, vasm 2.0f and `spf2ng.zip` as the security donor. With other compressors, verify the six extracted ROMs against the table below.
 
 The build command above, with the emblem image made by `tools/make_vslogo.py`, produces exactly these files. If yours differ, check that your `aerofgt.zip` is the MAME dump the converter expects; it stops with an error if a file's CRC is wrong. The Neo Geo set given with `--secref` does not change them: `sonicwi3.zip` and `sonicwi2.zip` give the same files.
 
@@ -101,7 +101,7 @@ The cartridge set, `out/aerofgtn/` (backup-RAM-safe layout):
 
 | File | Size | CRC32 | SHA1 |
 |---|---|---|---|
-| `538-p1.p1` | 1,048,576 | `a795c239` | `911ee7e2a3f4e5dd035c43ca98b020f8bc12340e` |
+| `538-p1.p1` | 1,048,576 | `b3828104` | `51fdf463821bb2531c5b8e437af7e4224b94b32f` |
 | `538-s1.s1` | 131,072 | `a8fb89ad` | `7d4ed43d89937b7c4c16676862e04f4c882f6d89` |
 | `538-m1.m1` | 131,072 | `475aa867` | `94aea6b9d89ccfe7b354b7331599ae8475d0193a` |
 | `538-v1.v1` | 2,097,152 | `b72e6abe` | `a7276d1cb693286fe87f945c9254e2f62bf28acb` |
