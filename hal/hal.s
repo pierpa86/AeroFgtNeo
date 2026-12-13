@@ -1643,3 +1643,37 @@ EX_AA           equ G_BXEX+28
 	include "ranking.s"
 	include "mvs_inputs.s"
 	endif
+
+	ifne VRAM_STAGE*FUSED
+; On the second staff screen the jet crosses the edge of the opaque
+; credits panel. Keep both rear 4x7 tree strips below the jet even when
+; they clear the panel. The separate 7x7 canopy stays in front of it.
+staff_trees:
+	cmpi.l  #$41784,LUT_PAGES+4    ; first lookup page after the writable overlay
+	bne.s   .ordinary
+	cmpi.w  #$0c70,d2              ; seven rows starting at the panel edge (Y=112)
+	bne.s   .ordinary
+	cmpi.w  #$6e7,d5               ; four consecutive 28-tile foliage frames
+	blo.s   .ordinary
+	cmpi.w  #$757,d5
+	bhs.s   .ordinary
+	tst.b   LOW_ALLOC
+	bne.s   .ordinary
+	; Reserve the extra lower-bank setup and finish before changing the ring.
+	swap    d7
+	subi.w  #64,d7
+	bpl.s   .ready
+	moveq   #64,d0
+	jsr     spr_fast_refill
+.ready:	swap    d7
+	ifne FZ_MERGE
+	move.w  #-1,FZ_MG_HN
+	endif
+	; Use the same saved registers and return path as fz_low_piece.
+	pea     spv_6300               ; the unscaled 4x7 writer, already charged for priority
+	movem.l d0-d6/a0-a2,-(sp)
+	moveq   #4,d6
+	bra.w   fz_low_under
+.ordinary:
+	jmp     spr_lo_v
+	endif

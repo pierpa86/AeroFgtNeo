@@ -4499,6 +4499,7 @@ fz_low_piece:
 	beq.w   .done
 	cmp.l   d1,d2
 	beq.w   .invisible
+fz_low_under equ *
 .under:
 	moveq   #0,d0
 	move.b  SS_LOW_USED(a6),d0
